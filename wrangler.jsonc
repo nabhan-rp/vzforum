@@ -1,0 +1,82 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vzforum",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Cloudflare Containers (PHP 8.5 + FrankenPHP) — scale-to-zero!
+  // Default `lite` (256 MiB RAM, 2 GB disk) fits comfortably inside the Workers Paid ($5/mo)
+  // 25 GiB-hr free allowance (~100 active hours/month). Upgrade to `basic` (1 GiB RAM) for busy forums.
+  "containers": [
+    {
+      "class_name": "FlarumContainer",
+      "image": "./Dockerfile",
+      "instance_type": "lite",
+      "max_instances": 5
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FLARUM_CONTAINER",
+        "class_name": "FlarumContainer"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FlarumContainer"]
+    }
+  ],
+
+  // Auto-provisioned by Cloudflare on One-Click Deploy (no manual IDs required!)
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "vz-forum-db",
+      "migrations_dir": "migrations","database_id": "abfb8ef5-44fe-4438-a3db-307ad0eca53f"
+    }
+  ],
+
+  "r2_buckets": [
+    {
+      "binding": "R2",
+      "bucket_name": "vz-forum-assets","preview_bucket_name": "vz-forum-assets"
+    }
+  ],
+
+  "kv_namespaces": [
+    {
+      "binding": "KV","id": "72d68b17bb5a4ed9b902825bd356eb18"
+    }
+  ],
+
+  // Non-secret runtime defaults (override freely in Cloudflare Dashboard without touching code)
+  "vars": {
+    "CONTAINER_SLEEP_AFTER_SECONDS": "180",
+    "GUEST_CACHE_TTL_SECONDS": "30",
+    "FLARUM_DEBUG": "false",
+    "FLARUM_AUTO_INSTALL": "false"
+  },
+
+  // Smart Cron Trigger: checks D1 `queue_jobs` directly in Worker and only wakes Container if work exists.
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

@@ -1,0 +1,265 @@
+<?php
+
+/*
+ * This file is part of Flarum Serverless (based on Flarum, MIT License).
+ *
+ * For detailed copyright and license information, please view the
+ * LICENSE file that was distributed with this source code.
+ */
+
+declare(strict_types=1);
+
+namespace FlarumServerless\Setup;
+
+use Flarum\Database\DatabaseMigrationRepository;
+use Flarum\Database\Migrator;
+use Flarum\Extension\Extension;
+use Flarum\Extension\ExtensionManager;
+use Flarum\Install\AdminUser;
+use Flarum\Install\BaseUrl;
+use Flarum\Install\Steps\CreateAdminUser;
+use Flarum\Install\Steps\EnableBundledExtensions;
+use Flarum\Install\Steps\WriteSettings;
+use FlarumServerless\Bridge\CloudflareBindingsClient;
+use FlarumServerless\Database\D1Connection;
+use FlarumServerless\Database\D1Pdo;
+use FlarumServerless\Filesystem\R2FlysystemAdapter;
+use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Connectors\SQLiteConnector;
+use Illuminate\Database\SQLiteConnection;
+use Illuminate\Filesystem\Filesystem;
+use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Str;
+use League\Flysystem\Filesystem as Flysystem;
+use PDO;
+
+/**
+ * Codeless Flarum v2.0 installer that provisions D1 schema, seeds default settings,
+ * creates the first administrator, enables default bundled extensions, and publishes
+ * initial static assets directly to Cloudflare R2 — zero `config.php` writes required.
+ */
+class ServerlessInstaller
+{
+    public function __construct(
+        private readonly string $basePath,
+        private readonly CloudflareBindingsClient $client
+    ) {
+    }
+
+    /**
+     * Check whether Flarum has already completed first-run setup in D1 / SQLite.
+     */
+    public function isInstalled(): bool
+    {
+        try {
+            $db = $this->createConnection();
+            $rows = $db->select("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'");
+            if ($rows === []) {
+                return false;
+            }
+
+            $version = $db->table('settings')->where('key', 'version')->value('value');
+
+            return is_string($version) && $version !== '';
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Run the full codeless Flarum v2.0 installation directly against D1 + R2.
+     *
+     * @return array{accessToken: string, adminUsername: string, forumTitle: string}
+     */
+    public function install(
+        string $forumTitle,
+        string $adminUsername,
+        string $adminEmail,
+        string $adminPassword,
+        string $publicUrl
+    ): array {
+        $db = $this->createConnection();
+        $files = new Filesystem();
+        $repository = new DatabaseMigrationRepository($db, 'migrations');
+        $migrator = new Migrator($repository, $db, $files);
+
+        // 1. Create migrations repository table if missing and run Flarum 2.0 core migrations.
+        if (! $migrator->repositoryExists()) {
+            $repository->createRepository();
+        }
+
+        $coreMigrationsPath = $this->basePath.'/vendor/flarum/core/migrations';
+        $migrator->run($coreMigrationsPath);
+
+        // 2. Write Flarum default settings tailored for serverless.
+        $baseUrl = BaseUrl::fromString($publicUrl);
+        $mailFrom = getenv('FLARUM_MAIL_FROM') ?: $baseUrl->toEmail('noreply');
+        $mailDriver = $this->client->isLocal() ? 'log' : 'cloudflare-email';
+
+        (new WriteSettings($db, [
+            'forum_title' => $forumTitle,
+            'welcome_title' => 'Welcome to '.$forumTitle,
+            'mail_from' => $mailFrom,
+            'mail_driver' => $mailDriver,
+        ]))->run();
+
+        // 3. Create administrator account and auto-login remember token.
+        $adminUser = new AdminUser($adminUsername, $adminPassword, $adminEmail);
+        $accessToken = Str::random(40);
+        (new CreateAdminUser($db, $adminUser, $accessToken))->run();
+
+        // 4. Enable Flarum's official default bundled extensions, run their migrations, and sync assets to R2.
+        $this->enableBundledExtensions($db, $migrator);
+
+        // 5. Publish FontAwesome & core public assets to R2 so Edge Worker serves them immediately.
+        $this->publishStaticAssetsToR2();
+
+        return [
+            'accessToken' => $accessToken,
+            'adminUsername' => $adminUsername,
+            'forumTitle' => $forumTitle,
+        ];
+    }
+
+    private function createConnection(): ConnectionInterface
+    {
+        if (! $this->client->isLocal()) {
+            $pdo = ($this->client->isWasm() && extension_loaded('pdo_cfd1'))
+                ? new PDO('cfd1:DB')
+                : new D1Pdo($this->client);
+
+            return new D1Connection($pdo, 'cloudflare-d1', '', [
+                'driver' => 'd1',
+                'database' => 'cloudflare-d1',
+                'prefix' => '',
+                'prefix_indexes' => true,
+            ]);
+        }
+
+        $dbPath = getenv('FLARUM_DB_PATH') ?: ($this->basePath.'/storage/flarum.sqlite');
+        if (! is_dir(dirname($dbPath))) {
+            @mkdir(dirname($dbPath), 0775, true);
+        }
+        if (! file_exists($dbPath)) {
+            touch($dbPath);
+        }
+
+        $pdo = (new SQLiteConnector())->connect(['database' => $dbPath]);
+
+        return new SQLiteConnection($pdo, $dbPath, '', ['driver' => 'sqlite', 'database' => $dbPath]);
+    }
+
+    private function enableBundledExtensions(ConnectionInterface $db, Migrator $migrator): void
+    {
+        $vendorPath = $this->basePath.'/vendor';
+        $installedJson = $vendorPath.'/composer/installed.json';
+        if (! file_exists($installedJson)) {
+            return;
+        }
+
+        $decoded = json_decode((string) file_get_contents($installedJson), true);
+        $packages = $decoded['packages'] ?? $decoded ?? [];
+
+        $defaultIds = EnableBundledExtensions::DEFAULT_ENABLED_EXTENSIONS;
+        $extensions = (new Collection($packages))
+            ->filter(static fn ($pkg) => Arr::get($pkg, 'type') === 'flarum-extension' && ! empty(Arr::get($pkg, 'name')))
+            ->map(static function ($pkg) use ($vendorPath): Extension {
+                $path = isset($pkg['install-path'])
+                    ? $vendorPath.'/composer/'.$pkg['install-path']
+                    : $vendorPath.'/'.Arr::get($pkg, 'name');
+                $ext = new Extension($path, $pkg);
+                $ext->setVersion((string) Arr::get($pkg, 'version', '2.0.0'));
+
+                return $ext;
+            })
+            ->mapWithKeys(static fn (Extension $ext) => [$ext->name => $ext]);
+
+        $selected = $extensions
+            ->filter(static fn (Extension $ext) => in_array($ext->getId(), $defaultIds, true))
+            ->map(static function (Extension $ext) use ($extensions): Extension {
+                $ext->calculateDependencies($extensions->map(static fn () => true)->toArray());
+
+                return $ext;
+            });
+
+        $ordered = ExtensionManager::resolveExtensionOrder($selected->all())['valid'];
+
+        $assetDisk = $this->buildAssetDisk();
+        foreach ($ordered as $extension) {
+            $extension->migrate($migrator);
+            if ($assetDisk !== null) {
+                $extension->copyAssetsTo($assetDisk);
+            }
+        }
+
+        $enabledIds = json_encode(array_map(static fn (Extension $ext) => $ext->getId(), $ordered));
+        $db->table('settings')->updateOrInsert(
+            ['key' => 'extensions_enabled'],
+            ['value' => $enabledIds]
+        );
+    }
+
+    private function buildAssetDisk(): ?FilesystemAdapter
+    {
+        if ($this->client->isLocal()) {
+            return null;
+        }
+
+        $adapter = new R2FlysystemAdapter($this->client, 'assets', '/assets');
+
+        return new FilesystemAdapter(new Flysystem($adapter), $adapter);
+    }
+
+    private function publishStaticAssetsToR2(): void
+    {
+        if ($this->client->isLocal()) {
+            return;
+        }
+
+        $sources = [
+            $this->basePath.'/vendor/flarum/font-awesome/webfonts' => 'assets/fonts',
+            $this->basePath.'/public/assets' => 'assets',
+        ];
+
+        foreach ($sources as $dir => $targetPrefix) {
+            if (! is_dir($dir)) {
+                continue;
+            }
+
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS)
+            );
+
+            foreach ($iterator as $file) {
+                if (! $file->isFile() || str_starts_with($file->getFilename(), '.')) {
+                    continue;
+                }
+
+                $relative = ltrim(str_replace($dir, '', $file->getPathname()), '/');
+                $key = $targetPrefix.'/'.$relative;
+                $contents = file_get_contents($file->getPathname());
+                if ($contents !== false) {
+                    $this->client->r2Put($key, $contents, $this->guessMime($file->getFilename()));
+                }
+            }
+        }
+    }
+
+    private function guessMime(string $filename): string
+    {
+        return match (strtolower(pathinfo($filename, PATHINFO_EXTENSION))) {
+            'css' => 'text/css; charset=utf-8',
+            'js' => 'application/javascript; charset=utf-8',
+            'woff2' => 'font/woff2',
+            'woff' => 'font/woff',
+            'ttf' => 'font/ttf',
+            'svg' => 'image/svg+xml',
+            'png' => 'image/png',
+            'jpg', 'jpeg' => 'image/jpeg',
+            'webp' => 'image/webp',
+            default => 'application/octet-stream',
+        };
+    }
+}

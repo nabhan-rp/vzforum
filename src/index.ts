@@ -1,0 +1,488 @@
+/*
+ * Flarum Serverless — Cloudflare Containers + Workers + D1 + R2 + KV Edition
+ * Licensed under the MIT License. Based on Flarum (https://flarum.org/).
+ */
+
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+
+interface GatewayProps {
+  internalSecret?: string;
+}
+
+interface D1QueryPayload {
+  sql: string;
+  params?: unknown[];
+}
+
+interface D1BatchPayload {
+  statements: D1QueryPayload[];
+}
+
+interface EmailSendPayload {
+  from: string;
+  to: string[];
+  subject: string;
+  text?: string;
+  html?: string;
+}
+
+/**
+ * Constant-time string comparison using Web Crypto subtle digest to avoid timing leaks.
+ */
+async function timingSafeEquals(a: string, b: string): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+  const viewA = new Uint8Array(hashA);
+  const viewB = new Uint8Array(hashB);
+  let diff = 0;
+  for (let i = 0; i < viewA.length; i++) {
+    diff |= viewA[i] ^ viewB[i];
+  }
+  return diff === 0;
+}
+
+/**
+ * Internal Cloudflare Resource Gateway invoked via Container outbound HTTP interception
+ * (`http://cf-bindings.internal`). Gives PHP 8.5 zero-credential access to D1, R2, KV, and Email.
+ */
+export class ResourceGateway extends WorkerEntrypoint<Env, GatewayProps> {
+  async fetch(request: Request): Promise<Response> {
+    const expectedSecret = this.ctx.props?.internalSecret;
+    if (expectedSecret) {
+      const provided = request.headers.get("X-CF-Internal-Secret") ?? "";
+      if (!(await timingSafeEquals(expectedSecret, provided))) {
+        return Response.json({ success: false, error: "Unauthorized gateway call" }, { status: 403 });
+      }
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    try {
+      // --- Cloudflare D1 ---
+      if (path === "/d1/query" && request.method === "POST") {
+        const body = (await request.json()) as D1QueryPayload;
+        const stmt = this.env.DB.prepare(body.sql).bind(...(body.params ?? []));
+        const result = await stmt.all();
+        return Response.json({
+          success: result.success,
+          results: result.results ?? [],
+          meta: result.meta ?? {},
+        });
+      }
+
+      if (path === "/d1/batch" && request.method === "POST") {
+        const body = (await request.json()) as D1BatchPayload;
+        const prepared = body.statements.map((s) =>
+          this.env.DB.prepare(s.sql).bind(...(s.params ?? []))
+        );
+        const results = await this.env.DB.batch(prepared);
+        return Response.json({
+          success: true,
+          results: results.map((r) => ({
+            success: r.success,
+            results: r.results ?? [],
+            meta: r.meta ?? {},
+          })),
+        });
+      }
+
+      // --- Cloudflare KV ---
+      if (path.startsWith("/kv/")) {
+        const key = decodeURIComponent(path.slice(4));
+        if (request.method === "GET") {
+          const val = await this.env.KV.get(key);
+          if (val === null) return new Response("Not Found", { status: 404 });
+          return new Response(val, { status: 200 });
+        }
+        if (request.method === "PUT") {
+          const ttlParam = url.searchParams.get("ttl");
+          const ttl = ttlParam ? Math.max(60, Number.parseInt(ttlParam, 10)) : undefined;
+          const value = await request.text();
+          await this.env.KV.put(key, value, ttl ? { expirationTtl: ttl } : undefined);
+          return new Response("OK", { status: 200 });
+        }
+        if (request.method === "DELETE") {
+          await this.env.KV.delete(key);
+          return new Response("OK", { status: 200 });
+        }
+      }
+
+      if (path === "/kv-flush" && request.method === "POST") {
+        const body = (await request.json()) as { prefix?: string };
+        const prefix = body.prefix ?? "flarum:cache:";
+        let cursor: string | undefined;
+        do {
+          const listed = await this.env.KV.list({ prefix, cursor });
+          await Promise.all(listed.keys.map((k) => this.env.KV.delete(k.name)));
+          cursor = listed.list_complete ? undefined : listed.cursor;
+        } while (cursor);
+        return Response.json({ success: true });
+      }
+
+      // --- Cloudflare R2 ---
+      if (path === "/r2/list" && request.method === "GET") {
+        const prefix = url.searchParams.get("prefix") ?? "";
+        const objects: Array<{ key: string; size: number; uploaded: number; contentType: string }> = [];
+        let cursor: string | undefined;
+        do {
+          const listed = await this.env.R2.list({ prefix, cursor });
+          for (const obj of listed.objects) {
+            objects.push({
+              key: obj.key,
+              size: obj.size,
+              uploaded: Math.floor(obj.uploaded.getTime() / 1000),
+              contentType: obj.httpMetadata?.contentType ?? "application/octet-stream",
+            });
+          }
+          cursor = listed.truncated ? listed.cursor : undefined;
+        } while (cursor);
+        return Response.json({ success: true, objects });
+      }
+
+      if (path.startsWith("/r2/object/")) {
+        const key = path
+          .slice("/r2/object/".length)
+          .split("/")
+          .map(decodeURIComponent)
+          .join("/");
+
+        if (request.method === "HEAD") {
+          const head = await this.env.R2.head(key);
+          if (!head) return new Response(null, { status: 404 });
+          return new Response(null, {
+            status: 200,
+            headers: {
+              "Content-Length": String(head.size),
+              "Content-Type": head.httpMetadata?.contentType ?? "application/octet-stream",
+              "X-R2-Uploaded": String(Math.floor(head.uploaded.getTime() / 1000)),
+            },
+          });
+        }
+
+        if (request.method === "GET") {
+          const obj = await this.env.R2.get(key);
+          if (!obj) return new Response("Not Found", { status: 404 });
+          return new Response(obj.body, {
+            status: 200,
+            headers: {
+              "Content-Type": obj.httpMetadata?.contentType ?? "application/octet-stream",
+            },
+          });
+        }
+
+        if (request.method === "PUT") {
+          const contentType = request.headers.get("Content-Type") ?? "application/octet-stream";
+          await this.env.R2.put(key, request.body, {
+            httpMetadata: { contentType },
+          });
+          return new Response("OK", { status: 200 });
+        }
+
+        if (request.method === "DELETE") {
+          await this.env.R2.delete(key);
+          return new Response("OK", { status: 200 });
+        }
+      }
+
+      // --- Serverless Transactional Email ---
+      if (path === "/email/send" && request.method === "POST") {
+        const payload = (await request.json()) as EmailSendPayload;
+
+        if (this.env.RESEND_API_KEY) {
+          const resendRes = await fetch("https://api.resend.com/emails", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${this.env.RESEND_API_KEY}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              from: payload.from,
+              to: payload.to,
+              subject: payload.subject,
+              html: payload.html || undefined,
+              text: payload.text || undefined,
+            }),
+          });
+          if (!resendRes.ok) {
+            const errBody = await resendRes.text();
+            console.error(JSON.stringify({ event: "email_send_failed", status: resendRes.status, errBody }));
+            return Response.json({ success: false, error: errBody }, { status: 502 });
+          }
+          return Response.json({ success: true, provider: "resend" });
+        }
+
+        // Safe structured log fallback when no external mail provider secret is configured yet.
+        console.log(
+          JSON.stringify({
+            event: "flarum_email_logged",
+            from: payload.from,
+            to: payload.to,
+            subject: payload.subject,
+          })
+        );
+        return Response.json({ success: true, provider: "log" });
+      }
+
+      return Response.json({ success: false, error: `Unknown gateway route: ${path}` }, { status: 404 });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(JSON.stringify({ event: "gateway_error", path, message }));
+      return Response.json({ success: false, error: message }, { status: 500 });
+    }
+  }
+}
+
+/**
+ * Container-backed Durable Object managing Flarum's PHP 8.5 + FrankenPHP runtime.
+ * Automatically sleeps after `CONTAINER_SLEEP_AFTER_SECONDS` of inactivity (scale-to-zero).
+ */
+export class FlarumContainer extends DurableObject<Env> {
+  private internalSecret: string | null = null;
+  private ready = false;
+
+  private getSleepAfterMs(): number {
+    const raw = Number.parseInt(this.env.CONTAINER_SLEEP_AFTER_SECONDS ?? "180", 10);
+    return Math.max(30, Number.isFinite(raw) ? raw : 180) * 1000;
+  }
+
+  private async ensureRunning(originUrl: string): Promise<string> {
+    const container = this.ctx.container;
+    if (!container) {
+      throw new Error("Cloudflare Container runtime is not attached to this Durable Object.");
+    }
+
+    if (!this.internalSecret) {
+      this.internalSecret = crypto.randomUUID();
+    }
+
+    if (!container.running) {
+      this.ready = false;
+
+      // Intercept outbound HTTP requests from PHP to `http://cf-bindings.internal`
+      // and route them securely into ResourceGateway with zero API tokens!
+      const exportsMap = (this.ctx as unknown as {
+        exports?: { ResourceGateway?: (opts: { props: GatewayProps }) => unknown };
+      }).exports;
+
+      if (exportsMap?.ResourceGateway && "interceptOutboundHttp" in container) {
+        await (container as unknown as {
+          interceptOutboundHttp: (host: string, entrypoint: unknown) => Promise<void>;
+        }).interceptOutboundHttp(
+          "cf-bindings.internal",
+          exportsMap.ResourceGateway({ props: { internalSecret: this.internalSecret } })
+        );
+      }
+
+      const containerEnv: Record<string, string> = {
+        CF_BINDINGS_MODE: "gateway",
+        CF_BINDINGS_GATEWAY_URL: "http://cf-bindings.internal",
+        CF_INTERNAL_SECRET: this.internalSecret,
+        FLARUM_URL: this.env.FLARUM_URL || originUrl,
+        FLARUM_DEBUG: this.env.FLARUM_DEBUG ?? "false",
+        FLARUM_AUTO_INSTALL: this.env.FLARUM_AUTO_INSTALL ?? "false",
+      };
+
+      if (this.env.FLARUM_TITLE) containerEnv.FLARUM_TITLE = this.env.FLARUM_TITLE;
+      if (this.env.FLARUM_ADMIN_USER) containerEnv.FLARUM_ADMIN_USER = this.env.FLARUM_ADMIN_USER;
+      if (this.env.FLARUM_ADMIN_EMAIL) containerEnv.FLARUM_ADMIN_EMAIL = this.env.FLARUM_ADMIN_EMAIL;
+      if (this.env.FLARUM_ADMIN_PASSWORD) containerEnv.FLARUM_ADMIN_PASSWORD = this.env.FLARUM_ADMIN_PASSWORD;
+      if (this.env.FLARUM_MAIL_FROM) containerEnv.FLARUM_MAIL_FROM = this.env.FLARUM_MAIL_FROM;
+      if (this.env.CF_R2_PUBLIC_URL) containerEnv.CF_R2_PUBLIC_URL = this.env.CF_R2_PUBLIC_URL;
+
+      container.start({
+        enableInternet: true,
+        env: containerEnv,
+      });
+
+      console.log(JSON.stringify({ event: "container_starting", sleepAfterMs: this.getSleepAfterMs() }));
+    }
+
+    if (!this.ready) {
+      await this.waitForHealth(container);
+      this.ready = true;
+    }
+
+    // Renew idle alarm so container sleeps automatically after inactivity.
+    await this.ctx.storage.setAlarm(Date.now() + this.getSleepAfterMs());
+
+    return this.internalSecret;
+  }
+
+  private async waitForHealth(container: NonNullable<DurableObjectState["container"]>): Promise<void> {
+    const port = container.getTcpPort(8080);
+    for (let attempt = 0; attempt < 30; attempt++) {
+      try {
+        const res = await port.fetch("http://127.0.0.1:8080/_cf_internal/health");
+        if (res.ok) return;
+      } catch {
+        // Container HTTP server is still booting.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new Error("Timed out waiting for Flarum container on port 8080.");
+  }
+
+  async alarm(): Promise<void> {
+    const container = this.ctx.container;
+    if (container && container.running) {
+      console.log(JSON.stringify({ event: "container_sleeping_idle" }));
+      this.ready = false;
+      await container.destroy();
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const originUrl = `${url.protocol}//${url.host}`;
+    const secret = await this.ensureRunning(originUrl);
+
+    const headers = new Headers(request.headers);
+    if (url.pathname === "/_cf_internal/cron") {
+      headers.set("X-CF-Internal-Secret", secret);
+    }
+
+    const forwardReq = new Request(request.url, {
+      method: request.method,
+      headers,
+      body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+      redirect: "manual",
+    });
+
+    const port = this.ctx.container!.getTcpPort(8080);
+    return port.fetch(forwardReq);
+  }
+}
+
+/**
+ * Serve `/assets/*` directly from Cloudflare R2 + Edge Cache without waking up the Container.
+ */
+async function tryServeAssetFromR2(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<Response | null> {
+  if (request.method !== "GET" && request.method !== "HEAD") return null;
+
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith("/assets/")) return null;
+
+  const cache = caches.default;
+  const cached = await cache.match(request);
+  if (cached) return cached;
+
+  const key = decodeURIComponent(url.pathname.slice(1)); // e.g. "assets/forum-abc.js"
+  const object = await env.R2.get(key);
+  if (!object) return null;
+
+  const isVersioned = url.searchParams.has("v") || /-[a-f0-9]{8}\.(js|css)$/.test(url.pathname);
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  headers.set("ETag", object.httpEtag);
+  headers.set(
+    "Cache-Control",
+    isVersioned ? "public, max-age=31536000, immutable" : "public, max-age=3600, stale-while-revalidate=86400"
+  );
+  headers.set("X-Flarum-Edge", "r2-hit");
+
+  const response = new Response(request.method === "HEAD" ? null : object.body, {
+    status: 200,
+    headers,
+  });
+
+  ctx.waitUntil(cache.put(request, response.clone()));
+  return response;
+}
+
+function isGuestCacheable(request: Request, url: URL): boolean {
+  if (request.method !== "GET") return false;
+  if (url.pathname.startsWith("/admin") || url.pathname.startsWith("/_cf_internal")) return false;
+  const cookie = request.headers.get("Cookie") ?? "";
+  if (cookie.includes("flarum_session=") || cookie.includes("flarum_remember=")) return false;
+  if (request.headers.has("Authorization")) return false;
+  return true;
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    // Block external calls to internal endpoints.
+    if (url.pathname.startsWith("/_cf_internal/")) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    // 1. Serve assets & avatars directly from Cloudflare R2 at the edge (0 container wake-up!).
+    const r2Asset = await tryServeAssetFromR2(request, env, ctx);
+    if (r2Asset) return r2Asset;
+
+    // 2. Serve unauthenticated guest reads from Cloudflare Edge Cache to keep Container asleep!
+    const guestTtl = Math.max(0, Number.parseInt(env.GUEST_CACHE_TTL_SECONDS ?? "30", 10) || 0);
+    const cacheable = guestTtl > 0 && isGuestCacheable(request, url);
+
+    if (cacheable) {
+      const cached = await caches.default.match(request);
+      if (cached) {
+        const hitHeaders = new Headers(cached.headers);
+        hitHeaders.set("X-Flarum-Edge", "guest-cache-hit");
+        return new Response(cached.body, { status: cached.status, headers: hitHeaders });
+      }
+    }
+
+    // 3. Forward dynamic / authenticated request to the scale-to-zero Flarum Container DO.
+    const id = env.FLARUM_CONTAINER.idFromName("flarum-primary");
+    const stub = env.FLARUM_CONTAINER.get(id);
+    const response = await stub.fetch(request);
+
+    // Cache public 200 guest responses that do not set cookies or cache-control: no-store.
+    if (
+      cacheable &&
+      response.status === 200 &&
+      !response.headers.has("Set-Cookie") &&
+      !(response.headers.get("Cache-Control") ?? "").includes("no-store")
+    ) {
+      const headers = new Headers(response.headers);
+      headers.set("Cache-Control", `public, s-maxage=${guestTtl}, stale-while-revalidate=${guestTtl * 2}`);
+      headers.set("X-Flarum-Edge", "container-origin");
+      const toCache = new Response(response.body, { status: response.status, headers });
+      ctx.waitUntil(caches.default.put(request, toCache.clone()));
+      return toCache;
+    }
+
+    return response;
+  },
+
+  /**
+   * Smart Cron Trigger: inspects D1 `queue_jobs` directly in the Worker first.
+   * Only wakes the Container if there are pending jobs OR on the top of each hour for scheduled maintenance.
+   */
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    let pendingJobs = 0;
+    try {
+      const row = await env.DB.prepare(
+        "SELECT COUNT(*) AS pending FROM queue_jobs WHERE available_at <= unixepoch()"
+      ).first<{ pending: number }>();
+      pendingJobs = Number(row?.pending ?? 0);
+    } catch {
+      // Forum not installed yet (queue_jobs table does not exist) — do NOT wake container.
+      return;
+    }
+
+    const scheduledMinute = new Date(controller.scheduledTime).getUTCMinutes();
+    const isHourlyMaintenance = scheduledMinute === 0;
+
+    if (pendingJobs === 0 && !isHourlyMaintenance) {
+      console.log(JSON.stringify({ event: "cron_skipped_idle", pendingJobs }));
+      return;
+    }
+
+    console.log(JSON.stringify({ event: "cron_waking_container", pendingJobs, isHourlyMaintenance }));
+    const id = env.FLARUM_CONTAINER.idFromName("flarum-primary");
+    const stub = env.FLARUM_CONTAINER.get(id);
+    const res = await stub.fetch("https://flarum.internal/_cf_internal/cron", { method: "POST" });
+    console.log(JSON.stringify({ event: "cron_completed", status: res.status }));
+  },
+} satisfies ExportedHandler<Env>;

@@ -1,0 +1,20 @@
+{
+	auto_https off
+	admin off
+	frankenphp
+	order php_server before file_server
+}
+
+:8080 {
+	root * /app/public
+	encode zstd gzip
+
+	# Health probe routed directly to PHP without heavy boot
+	@health path /_cf_internal/health
+	php_server
+
+	header {
+		-Server
+		-X-Powered-By
+	}
+}

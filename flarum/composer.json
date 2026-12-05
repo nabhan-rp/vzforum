@@ -1,0 +1,51 @@
+{
+    "name": "nabhan-rp/flarum-serverless-app",
+    "description": "Serverless-ready Flarum v2.0 distribution for Cloudflare Workers, Containers, D1, R2, and KV.",
+    "type": "project",
+    "keywords": [
+        "flarum",
+        "forum",
+        "serverless",
+        "cloudflare-workers",
+        "cloudflare-containers",
+        "d1",
+        "r2"
+    ],
+    "homepage": "https://github.com/nabhan-rp/flarum-serverless",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "flarum/approval": "*",
+        "flarum/audit": "*",
+        "flarum/bbcode": "*",
+        "flarum/core": "^2.0.0",
+        "flarum/deck": "*",
+        "flarum/emoji": "*",
+        "flarum/flags": "*",
+        "flarum/gdpr": "*",
+        "flarum/lang-english": "*",
+        "flarum/likes": "*",
+        "flarum/lock": "*",
+        "flarum/markdown": "*",
+        "flarum/mentions": "*",
+        "flarum/messages": "*",
+        "flarum/nicknames": "*",
+        "flarum/statistics": "*",
+        "flarum/sticky": "*",
+        "flarum/subscriptions": "*",
+        "flarum/suspend": "*",
+        "flarum/tags": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "FlarumServerless\\": "src/"
+        }
+    },
+    "config": {
+        "preferred-install": "dist",
+        "sort-packages": true,
+        "optimize-autoloader": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

@@ -1,0 +1,14 @@
+node_modules
+.wrangler
+.git
+src
+migrations
+package*.json
+tsconfig.json
+wrangler.jsonc
+worker-configuration.d.ts
+README.md
+flarum/vendor
+flarum/storage/logs/*
+flarum/storage/cache/*
+flarum/storage/sessions/*
