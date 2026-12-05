@@ -13,15 +13,11 @@ namespace FlarumServerless\Setup;
 
 use Carbon\Carbon;
 use Flarum\Database\DatabaseMigrationRepository;
-use Flarum\Database\MigrationContext;
 use Flarum\Database\Migrator;
 use Flarum\Extension\Extension;
 use Flarum\Extension\ExtensionManager;
 use Flarum\Formatter\XsltPolyfill;
 use Flarum\Foundation\Application;
-use Flarum\Foundation\Config;
-use Flarum\Foundation\MaintenanceMode;
-use Flarum\Foundation\Paths;
 use Flarum\Group\Group;
 use Flarum\Install\AdminUser;
 use Flarum\Install\BaseUrl;
@@ -29,21 +25,13 @@ use Flarum\Install\Steps\CreateAdminUser;
 use Flarum\Install\Steps\EnableBundledExtensions;
 use Flarum\Install\Steps\WriteSettings;
 use Flarum\Settings\DatabaseSettingsRepository;
-use Flarum\Settings\DefaultSettingsRepository;
-use Flarum\Settings\SettingsRepositoryInterface;
-use Flarum\Settings\SettingsServiceProvider;
 use FlarumServerless\Bridge\CloudflareBindingsClient;
 use FlarumServerless\Database\D1Connection;
 use FlarumServerless\Database\D1Pdo;
 use FlarumServerless\Filesystem\R2FlysystemAdapter;
-use FlarumServerless\ServerlessSite;
-use Illuminate\Container\Container;
-use Illuminate\Contracts\Container\Container as ContainerContract;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Connectors\SQLiteConnector;
-use Illuminate\Database\Schema\Builder;
 use Illuminate\Database\SQLiteConnection;
-use Illuminate\Events\Dispatcher as EventDispatcher;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Support\Arr;
@@ -126,7 +114,7 @@ class ServerlessInstaller
 
         // 3. Enable Flarum's official default bundled extensions, run their migrations while
         //    `users` is still empty (avoids D1 table-rebuild foreign-key cascade issues), and sync assets to R2.
-        $this->enableBundledExtensions($db, $repository, $files, $publicUrl);
+        $this->enableBundledExtensions($db, $migrator);
 
         // 4. Create administrator account and auto-login remember token idempotently.
         $accessToken = Str::random(40);
@@ -207,12 +195,8 @@ class ServerlessInstaller
         return new SQLiteConnection($pdo, $dbPath, '', ['driver' => 'sqlite', 'database' => $dbPath]);
     }
 
-    private function enableBundledExtensions(
-        ConnectionInterface $db,
-        DatabaseMigrationRepository $repository,
-        Filesystem $files,
-        string $publicUrl
-    ): void {
+    private function enableBundledExtensions(ConnectionInterface $db, Migrator $migrator): void
+    {
         $vendorPath = $this->basePath.'/vendor';
         $installedJson = $vendorPath.'/composer/installed.json';
         if (! file_exists($installedJson)) {
@@ -245,11 +229,10 @@ class ServerlessInstaller
             });
 
         $ordered = ExtensionManager::resolveExtensionOrder($selected->all())['valid'];
-        $extMigrator = $this->buildExtensionMigrator($db, $repository, $files, $ordered, $publicUrl);
 
         $assetDisk = $this->buildAssetDisk();
         foreach ($ordered as $extension) {
-            $extension->migrate($extMigrator);
+            $extension->migrate($migrator);
             if ($assetDisk !== null) {
                 $extension->copyAssetsTo($assetDisk);
             }
@@ -257,75 +240,6 @@ class ServerlessInstaller
 
         $enabledIds = json_encode(array_map(static fn (Extension $ext) => $ext->getId(), $ordered));
         (new DatabaseSettingsRepository($db))->set('extensions_enabled', (string) $enabledIds);
-    }
-
-    /**
-     * @param  array<int, Extension>  $extensions
-     */
-    private function buildExtensionMigrator(
-        ConnectionInterface $db,
-        DatabaseMigrationRepository $repository,
-        Filesystem $files,
-        array $extensions,
-        string $publicUrl
-    ): Migrator {
-        $container = new Container();
-        $enabledIds = array_map(static fn (Extension $ext) => $ext->getId(), $extensions);
-        /** @var Builder $schema */
-        $schema = $db->getSchemaBuilder();
-
-        $paths = new Paths([
-            'base' => $this->basePath,
-            'public' => $this->basePath.'/public',
-            'storage' => ServerlessSite::resolveWritableStoragePath($this->basePath, $this->client),
-        ]);
-        $configArr = ServerlessSite::buildConfigArray($this->basePath, $this->client);
-        $configArr['url'] = $publicUrl;
-        $config = new Config($configArr);
-
-        $container->instance(ContainerContract::class, $container);
-        $container->instance(Builder::class, $schema);
-        $container->instance(ConnectionInterface::class, $db);
-        $container->instance(Paths::class, $paths);
-        $container->instance(Config::class, $config);
-
-        $defaults = SettingsServiceProvider::defaults();
-        $container->instance('flarum.settings.default', $defaults);
-        $container->instance(SettingsRepositoryInterface::class, new DefaultSettingsRepository(
-            new DatabaseSettingsRepository($db),
-            $defaults
-        ));
-
-        $refreshDefaults = static function () use ($extensions, $container, $defaults): void {
-            $defaults->forget($defaults->keys()->all());
-            foreach (SettingsServiceProvider::defaults() as $key => $value) {
-                $defaults->put($key, $value);
-            }
-            foreach ($extensions as $extension) {
-                $extension->getSettingsDefaults($container, $defaults);
-            }
-        };
-
-        $container->instance(
-            MigrationContext::class,
-            new MigrationContext($schema, $enabledIds, $container->make(SettingsRepositoryInterface::class), $refreshDefaults)
-        );
-
-        $migrator = new Migrator($repository, $db, $files, $container);
-
-        $container->singleton(ExtensionManager::class, static function () use ($container, $migrator, $paths, $config, $files) {
-            return new ExtensionManager(
-                $container->make(SettingsRepositoryInterface::class),
-                $paths,
-                $container,
-                $migrator,
-                new EventDispatcher($container),
-                $files,
-                new MaintenanceMode($config, $container->make(SettingsRepositoryInterface::class)),
-            );
-        });
-
-        return $migrator;
     }
 
     private function buildAssetDisk(): ?FilesystemAdapter
