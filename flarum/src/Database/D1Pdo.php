@@ -83,7 +83,7 @@ class D1Pdo extends PDO
     #[ReturnTypeWillChange]
     public function exec(string $statement): int|false
     {
-        if (self::isTransactionControlSql($statement)) {
+        if (self::isTransactionControlSql($statement) || self::isUnsupportedD1Statement($statement)) {
             return 0;
         }
 
@@ -176,5 +176,33 @@ class D1Pdo extends PDO
         $trimmed = ltrim($sql);
 
         return preg_match('/^(BEGIN(\s+(DEFERRED|IMMEDIATE|EXCLUSIVE))?(\s+TRANSACTION)?|COMMIT(\s+TRANSACTION)?|END(\s+TRANSACTION)?|ROLLBACK(\s+TRANSACTION)?(\s+TO\s+.*)?|SAVEPOINT\s+.*|RELEASE(\s+SAVEPOINT)?\s+.*)\s*;?$/i', $trimmed) === 1;
+    }
+
+    /**
+     * Detect low-level SQLite administrative statements blocked by Cloudflare D1 (`SQLITE_AUTH`),
+     * such as `PRAGMA writable_schema = ON/OFF` and direct `UPDATE sqlite_master` hacks in legacy
+     * SQLite migrations (whose foreign keys are already created natively by Laravel 11/12 table rebuilds).
+     */
+    public static function isUnsupportedD1Statement(string $sql): bool
+    {
+        $trimmed = ltrim($sql);
+
+        if (preg_match('/^PRAGMA\s+(?:main\.)?(?:writable_schema|journal_mode|wal_checkpoint|synchronous|locking_mode|mmap_size|page_size|cache_size|auto_vacuum)\b/i', $trimmed) === 1) {
+            return true;
+        }
+
+        if (preg_match('/^PRAGMA\s+(?:main\.)?schema_version\s*=/i', $trimmed) === 1) {
+            return true;
+        }
+
+        if (preg_match('/^(?:UPDATE|DELETE\s+FROM|INSERT\s+(?:OR\s+\w+\s+)?INTO)\s+["`\[]?(?:main\.)?sqlite_(?:master|schema)["`\]]?\b/i', $trimmed) === 1) {
+            return true;
+        }
+
+        if (preg_match('/^VACUUM\b/i', $trimmed) === 1) {
+            return true;
+        }
+
+        return false;
     }
 }

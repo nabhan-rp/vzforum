@@ -11,22 +11,39 @@ declare(strict_types=1);
 
 namespace FlarumServerless\Setup;
 
+use Carbon\Carbon;
 use Flarum\Database\DatabaseMigrationRepository;
+use Flarum\Database\MigrationContext;
 use Flarum\Database\Migrator;
 use Flarum\Extension\Extension;
 use Flarum\Extension\ExtensionManager;
+use Flarum\Formatter\XsltPolyfill;
+use Flarum\Foundation\Application;
+use Flarum\Foundation\Config;
+use Flarum\Foundation\MaintenanceMode;
+use Flarum\Foundation\Paths;
+use Flarum\Group\Group;
 use Flarum\Install\AdminUser;
 use Flarum\Install\BaseUrl;
 use Flarum\Install\Steps\CreateAdminUser;
 use Flarum\Install\Steps\EnableBundledExtensions;
 use Flarum\Install\Steps\WriteSettings;
+use Flarum\Settings\DatabaseSettingsRepository;
+use Flarum\Settings\DefaultSettingsRepository;
+use Flarum\Settings\SettingsRepositoryInterface;
+use Flarum\Settings\SettingsServiceProvider;
 use FlarumServerless\Bridge\CloudflareBindingsClient;
 use FlarumServerless\Database\D1Connection;
 use FlarumServerless\Database\D1Pdo;
 use FlarumServerless\Filesystem\R2FlysystemAdapter;
+use FlarumServerless\ServerlessSite;
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Container\Container as ContainerContract;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Connectors\SQLiteConnector;
+use Illuminate\Database\Schema\Builder;
 use Illuminate\Database\SQLiteConnection;
+use Illuminate\Events\Dispatcher as EventDispatcher;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Support\Arr;
@@ -93,7 +110,8 @@ class ServerlessInstaller
         $coreMigrationsPath = $this->basePath.'/vendor/flarum/core/migrations';
         $migrator->run($coreMigrationsPath);
 
-        // 2. Write Flarum default settings tailored for serverless.
+        // 2. Seed Flarum default settings (deferring `version` commit until all steps succeed
+        //    so interrupted setups remain safely resumable).
         $baseUrl = BaseUrl::fromString($publicUrl);
         $mailFrom = getenv('FLARUM_MAIL_FROM') ?: $baseUrl->toEmail('noreply');
         $mailDriver = $this->client->isLocal() ? 'log' : 'cloudflare-email';
@@ -104,23 +122,61 @@ class ServerlessInstaller
             'mail_from' => $mailFrom,
             'mail_driver' => $mailDriver,
         ]))->run();
+        $db->table('settings')->where('key', 'version')->delete();
 
-        // 3. Create administrator account and auto-login remember token.
-        $adminUser = new AdminUser($adminUsername, $adminPassword, $adminEmail);
+        // 3. Enable Flarum's official default bundled extensions, run their migrations while
+        //    `users` is still empty (avoids D1 table-rebuild foreign-key cascade issues), and sync assets to R2.
+        $this->enableBundledExtensions($db, $repository, $files, $publicUrl);
+
+        // 4. Create administrator account and auto-login remember token idempotently.
         $accessToken = Str::random(40);
-        (new CreateAdminUser($db, $adminUser, $accessToken))->run();
+        $this->ensureAdminUser($db, $adminUsername, $adminEmail, $adminPassword, $accessToken);
 
-        // 4. Enable Flarum's official default bundled extensions, run their migrations, and sync assets to R2.
-        $this->enableBundledExtensions($db, $migrator);
-
-        // 5. Publish FontAwesome & core public assets to R2 so Edge Worker serves them immediately.
+        // 5. Publish FontAwesome, XSLT polyfill, & core public assets to R2 so Edge Worker serves them immediately.
         $this->publishStaticAssetsToR2();
+
+        // 6. Atomically mark installation complete once schema, admin, and assets are ready.
+        (new DatabaseSettingsRepository($db))->set('version', Application::VERSION);
 
         return [
             'accessToken' => $accessToken,
             'adminUsername' => $adminUsername,
             'forumTitle' => $forumTitle,
         ];
+    }
+
+    private function ensureAdminUser(
+        ConnectionInterface $db,
+        string $adminUsername,
+        string $adminEmail,
+        string $adminPassword,
+        string $accessToken
+    ): void {
+        $existing = $db->table('users')
+            ->where('username', $adminUsername)
+            ->orWhere('email', $adminEmail)
+            ->first();
+
+        if ($existing === null) {
+            $adminUser = new AdminUser($adminUsername, $adminPassword, $adminEmail);
+            (new CreateAdminUser($db, $adminUser, $accessToken))->run();
+
+            return;
+        }
+
+        $uid = (int) $existing->id;
+        $db->table('group_user')->updateOrInsert([
+            'user_id' => $uid,
+            'group_id' => Group::ADMINISTRATOR_ID,
+        ]);
+
+        $db->table('access_tokens')->insert([
+            'type' => 'session_remember',
+            'token' => $accessToken,
+            'user_id' => $uid,
+            'created_at' => Carbon::now(),
+            'last_activity_at' => Carbon::now(),
+        ]);
     }
 
     private function createConnection(): ConnectionInterface
@@ -151,8 +207,12 @@ class ServerlessInstaller
         return new SQLiteConnection($pdo, $dbPath, '', ['driver' => 'sqlite', 'database' => $dbPath]);
     }
 
-    private function enableBundledExtensions(ConnectionInterface $db, Migrator $migrator): void
-    {
+    private function enableBundledExtensions(
+        ConnectionInterface $db,
+        DatabaseMigrationRepository $repository,
+        Filesystem $files,
+        string $publicUrl
+    ): void {
         $vendorPath = $this->basePath.'/vendor';
         $installedJson = $vendorPath.'/composer/installed.json';
         if (! file_exists($installedJson)) {
@@ -185,20 +245,87 @@ class ServerlessInstaller
             });
 
         $ordered = ExtensionManager::resolveExtensionOrder($selected->all())['valid'];
+        $extMigrator = $this->buildExtensionMigrator($db, $repository, $files, $ordered, $publicUrl);
 
         $assetDisk = $this->buildAssetDisk();
         foreach ($ordered as $extension) {
-            $extension->migrate($migrator);
+            $extension->migrate($extMigrator);
             if ($assetDisk !== null) {
                 $extension->copyAssetsTo($assetDisk);
             }
         }
 
         $enabledIds = json_encode(array_map(static fn (Extension $ext) => $ext->getId(), $ordered));
-        $db->table('settings')->updateOrInsert(
-            ['key' => 'extensions_enabled'],
-            ['value' => $enabledIds]
+        (new DatabaseSettingsRepository($db))->set('extensions_enabled', (string) $enabledIds);
+    }
+
+    /**
+     * @param  array<int, Extension>  $extensions
+     */
+    private function buildExtensionMigrator(
+        ConnectionInterface $db,
+        DatabaseMigrationRepository $repository,
+        Filesystem $files,
+        array $extensions,
+        string $publicUrl
+    ): Migrator {
+        $container = new Container();
+        $enabledIds = array_map(static fn (Extension $ext) => $ext->getId(), $extensions);
+        /** @var Builder $schema */
+        $schema = $db->getSchemaBuilder();
+
+        $paths = new Paths([
+            'base' => $this->basePath,
+            'public' => $this->basePath.'/public',
+            'storage' => ServerlessSite::resolveWritableStoragePath($this->basePath, $this->client),
+        ]);
+        $configArr = ServerlessSite::buildConfigArray($this->basePath, $this->client);
+        $configArr['url'] = $publicUrl;
+        $config = new Config($configArr);
+
+        $container->instance(ContainerContract::class, $container);
+        $container->instance(Builder::class, $schema);
+        $container->instance(ConnectionInterface::class, $db);
+        $container->instance(Paths::class, $paths);
+        $container->instance(Config::class, $config);
+
+        $defaults = SettingsServiceProvider::defaults();
+        $container->instance('flarum.settings.default', $defaults);
+        $container->instance(SettingsRepositoryInterface::class, new DefaultSettingsRepository(
+            new DatabaseSettingsRepository($db),
+            $defaults
+        ));
+
+        $refreshDefaults = static function () use ($extensions, $container, $defaults): void {
+            $defaults->forget($defaults->keys()->all());
+            foreach (SettingsServiceProvider::defaults() as $key => $value) {
+                $defaults->put($key, $value);
+            }
+            foreach ($extensions as $extension) {
+                $extension->getSettingsDefaults($container, $defaults);
+            }
+        };
+
+        $container->instance(
+            MigrationContext::class,
+            new MigrationContext($schema, $enabledIds, $container->make(SettingsRepositoryInterface::class), $refreshDefaults)
         );
+
+        $migrator = new Migrator($repository, $db, $files, $container);
+
+        $container->singleton(ExtensionManager::class, static function () use ($container, $migrator, $paths, $config, $files) {
+            return new ExtensionManager(
+                $container->make(SettingsRepositoryInterface::class),
+                $paths,
+                $container,
+                $migrator,
+                new EventDispatcher($container),
+                $files,
+                new MaintenanceMode($config, $container->make(SettingsRepositoryInterface::class)),
+            );
+        });
+
+        return $migrator;
     }
 
     private function buildAssetDisk(): ?FilesystemAdapter
@@ -245,13 +372,28 @@ class ServerlessInstaller
                 }
             }
         }
+
+        // Publish Flarum 2.0 XSLT polyfill assets required by modern browsers without native XSLTProcessor.
+        if (class_exists(XsltPolyfill::class) && ($xsltSourceDir = XsltPolyfill::findSource())) {
+            foreach (XsltPolyfill::FILES as $source => $target) {
+                $fullPath = $xsltSourceDir.'/'.$source;
+                if (is_file($fullPath)) {
+                    $contents = file_get_contents($fullPath);
+                    if ($contents !== false) {
+                        $this->client->r2Put('assets/'.ltrim($target, '/'), $contents, $this->guessMime($fullPath));
+                    }
+                }
+            }
+        }
     }
 
     private function guessMime(string $filename): string
     {
         return match (strtolower(pathinfo($filename, PATHINFO_EXTENSION))) {
             'css' => 'text/css; charset=utf-8',
-            'js' => 'application/javascript; charset=utf-8',
+            'js', 'mjs' => 'application/javascript; charset=utf-8',
+            'json', 'map' => 'application/json; charset=utf-8',
+            'wasm' => 'application/wasm',
             'woff2' => 'font/woff2',
             'woff' => 'font/woff',
             'ttf' => 'font/ttf',

@@ -247,6 +247,7 @@ class R2FlysystemAdapter implements FilesystemAdapter
             'mjs' => 'application/javascript; charset=utf-8',
             'map' => 'application/json; charset=utf-8',
             'json' => 'application/json; charset=utf-8',
+            'wasm' => 'application/wasm',
             'svg' => 'image/svg+xml',
             'png' => 'image/png',
             'jpg' => 'image/jpeg',

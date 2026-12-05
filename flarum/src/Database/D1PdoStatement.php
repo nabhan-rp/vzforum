@@ -73,7 +73,7 @@ class D1PdoStatement extends PDOStatement
         $this->cursor = 0;
         $this->affectedRows = 0;
 
-        if (D1Pdo::isTransactionControlSql($this->sql)) {
+        if (D1Pdo::isTransactionControlSql($this->sql) || D1Pdo::isUnsupportedD1Statement($this->sql)) {
             return true;
         }
 
