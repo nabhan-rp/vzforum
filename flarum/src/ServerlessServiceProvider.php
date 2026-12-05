@@ -18,6 +18,9 @@ use FlarumServerless\Bridge\CloudflareBindingsClient;
 use FlarumServerless\Cache\KvCacheStore;
 use FlarumServerless\Database\D1Connection;
 use FlarumServerless\Database\D1Pdo;
+use FlarumServerless\Filesystem\R2FilesystemDriver;
+use FlarumServerless\Mail\CloudflareEmailDriver;
+use FlarumServerless\Session\KvSessionDriver;
 use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Contracts\Cache\Store;
@@ -41,6 +44,11 @@ class ServerlessServiceProvider extends AbstractServiceProvider
 {
     public function register(): void
     {
+        if ($this->container->bound('flarum.serverless.bootstrapped')) {
+            return;
+        }
+        $this->container->instance('flarum.serverless.bootstrapped', true);
+
         $this->container->singleton(CloudflareBindingsClient::class, function (): CloudflareBindingsClient {
             return new CloudflareBindingsClient();
         });
@@ -48,11 +56,39 @@ class ServerlessServiceProvider extends AbstractServiceProvider
         /** @var CloudflareBindingsClient $client */
         $client = $this->container->make(CloudflareBindingsClient::class);
 
-        // 1. Register Cloudflare D1 database connection when running in serverless mode.
+        // 1. Register Cloudflare D1 database, KV cache/session, R2 disks, and Email drivers in serverless mode.
         if (! $client->isLocal()) {
             $this->registerD1Database($client);
             $this->registerKvCache($client);
+            $this->registerServerlessDrivers();
             $this->registerStderrLogger();
+        }
+    }
+
+    private function registerServerlessDrivers(): void
+    {
+        if ($this->container->bound('flarum.filesystem.drivers')) {
+            $this->container->extend('flarum.filesystem.drivers', static function (array $drivers): array {
+                $drivers['cloudflare-r2'] = R2FilesystemDriver::class;
+
+                return $drivers;
+            });
+        }
+
+        if ($this->container->bound('flarum.session.drivers')) {
+            $this->container->extend('flarum.session.drivers', static function (array $drivers): array {
+                $drivers['cloudflare-kv'] = KvSessionDriver::class;
+
+                return $drivers;
+            });
+        }
+
+        if ($this->container->bound('mail.supported_drivers')) {
+            $this->container->extend('mail.supported_drivers', static function (array $drivers): array {
+                $drivers['cloudflare-email'] = CloudflareEmailDriver::class;
+
+                return $drivers;
+            });
         }
     }
 

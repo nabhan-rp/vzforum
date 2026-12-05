@@ -447,12 +447,10 @@ final class CloudflareBindingsClient
         $result = curl_exec($ch);
         if ($result === false) {
             $err = curl_error($ch);
-            curl_close($ch);
             throw new RuntimeException("Cloudflare bindings gateway request failed ({$method} {$url}): {$err}");
         }
 
         $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
 
         return [
             'status' => $status,

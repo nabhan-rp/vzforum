@@ -11,13 +11,23 @@ declare(strict_types=1);
 
 namespace FlarumServerless;
 
+use Flarum\Foundation\Application;
 use Flarum\Foundation\Config;
 use Flarum\Foundation\InstalledSite;
 use Flarum\Foundation\Paths;
 use Flarum\Foundation\Site;
 use Flarum\Foundation\SiteInterface;
 use FlarumServerless\Bridge\CloudflareBindingsClient;
+use FlarumServerless\Cache\KvCacheStore;
+use Illuminate\Cache\Repository as CacheRepository;
+use Illuminate\Contracts\Cache\Repository;
+use Illuminate\Contracts\Cache\Store;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Support\Arr;
+use Monolog\Formatter\JsonFormatter;
+use Monolog\Handler\StreamHandler;
+use Monolog\Level;
+use Monolog\Logger;
 
 /**
  * Zero-configuration serverless bootstrap for Flarum v2.0.
@@ -54,7 +64,59 @@ class ServerlessSite extends Site
             error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
         }
 
-        $site = new InstalledSite($paths, $config);
+        $site = new class($paths, $config, $client) extends InstalledSite {
+            public function __construct(
+                Paths $paths,
+                Config $config,
+                private readonly CloudflareBindingsClient $client
+            ) {
+                parent::__construct($paths, $config);
+            }
+
+            protected function registerLogger(Container $container): void
+            {
+                parent::registerLogger($container);
+
+                if (! $this->client->isLocal()) {
+                    $logLevel = $this->config->inDebugMode() ? Level::Debug : Level::Info;
+                    $stderrHandler = new StreamHandler('php://stderr', $logLevel);
+                    $stderrHandler->setFormatter(new JsonFormatter());
+
+                    $logger = $container->make('log');
+                    if ($logger instanceof Logger) {
+                        $logger->pushHandler($stderrHandler);
+                    }
+                }
+            }
+
+            protected function registerCache(Container $container): void
+            {
+                parent::registerCache($container);
+
+                if (! $this->client->isLocal()) {
+                    $client = $this->client;
+                    $container->singleton('cache.filestore', static function () use ($client): Store {
+                        return new KvCacheStore($client);
+                    });
+                    $container->alias('cache.filestore', Store::class);
+
+                    $container->singleton('cache.store', static function (Container $c): CacheRepository {
+                        return new CacheRepository($c->make('cache.filestore'));
+                    });
+                    $container->alias('cache.store', Repository::class);
+                    $container->alias('cache.store', CacheRepository::class);
+
+                    // Register ServerlessServiceProvider as the VERY FIRST booting callback
+                    // so D1 (`driver => d1`), R2, KV, and Email drivers are bound BEFORE
+                    // ExtensionServiceProvider's booting callback queries `settings` from D1.
+                    if ($container instanceof Application) {
+                        $container->booting(static function () use ($container): void {
+                            $container->register(ServerlessServiceProvider::class);
+                        });
+                    }
+                }
+            }
+        };
 
         return $site->extendWith(static::loadExtenders($basePath));
     }
