@@ -17,17 +17,17 @@ RUN install-php-extensions \
 
 # Tune PHP for low-memory serverless containers (lite 256MiB / basic 1GiB)
 RUN { \
-    echo 'memory_limit=160M'; \
+    echo 'memory_limit=128M'; \
     echo 'upload_max_filesize=20M'; \
     echo 'post_max_size=24M'; \
-    echo 'max_execution_time=60'; \
+    echo 'max_execution_time=120'; \
     echo 'expose_php=Off'; \
     echo 'display_errors=Off'; \
     echo 'log_errors=On'; \
     echo 'error_log=/dev/stderr'; \
     echo 'opcache.enable=1'; \
-    echo 'opcache.memory_consumption=64'; \
-    echo 'opcache.interned_strings_buffer=16'; \
+    echo 'opcache.memory_consumption=32'; \
+    echo 'opcache.interned_strings_buffer=8'; \
     echo 'opcache.max_accelerated_files=16000'; \
     echo 'opcache.validate_timestamps=0'; \
     echo 'opcache.save_comments=1'; \
@@ -43,11 +43,14 @@ RUN composer install \
     --no-dev \
     --no-interaction \
     --prefer-dist \
-    --optimize-autoloader \
-    --classmap-authoritative
+    --optimize-autoloader
 
-# Copy Flarum serverless PHP bridge & entrypoints
+# Copy Flarum serverless PHP bridge & entrypoints, then build authoritative classmap including src/
 COPY flarum/ ./
+RUN composer dump-autoload \
+    --no-dev \
+    --optimize \
+    --classmap-authoritative
 COPY Caddyfile /etc/caddy/Caddyfile
 
 # Prepare writable scratch storage directories

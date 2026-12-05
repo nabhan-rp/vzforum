@@ -243,13 +243,14 @@ export class ResourceGateway extends WorkerEntrypoint<Env, GatewayProps> {
 export class FlarumContainer extends DurableObject<Env> {
   private internalSecret: string | null = null;
   private ready = false;
+  private startupPromise: Promise<void> | null = null;
 
   private getSleepAfterMs(): number {
     const raw = Number.parseInt(this.env.CONTAINER_SLEEP_AFTER_SECONDS ?? "180", 10);
     return Math.max(30, Number.isFinite(raw) ? raw : 180) * 1000;
   }
 
-  private async ensureRunning(originUrl: string): Promise<string> {
+  private async ensureRunning(): Promise<string> {
     const container = this.ctx.container;
     if (!container) {
       throw new Error("Cloudflare Container runtime is not attached to this Durable Object.");
@@ -259,6 +260,26 @@ export class FlarumContainer extends DurableObject<Env> {
       this.internalSecret = crypto.randomUUID();
     }
 
+    if (!container.running || !this.ready) {
+      if (!this.startupPromise) {
+        const secret = this.internalSecret;
+        this.startupPromise = this.bootAndWait(container, secret).finally(() => {
+          this.startupPromise = null;
+        });
+      }
+      await this.startupPromise;
+    }
+
+    // Renew idle alarm so container sleeps automatically after inactivity.
+    await this.ctx.storage.setAlarm(Date.now() + this.getSleepAfterMs());
+
+    return this.internalSecret;
+  }
+
+  private async bootAndWait(
+    container: NonNullable<DurableObjectState["container"]>,
+    internalSecret: string
+  ): Promise<void> {
     if (!container.running) {
       this.ready = false;
 
@@ -273,19 +294,19 @@ export class FlarumContainer extends DurableObject<Env> {
           interceptOutboundHttp: (host: string, entrypoint: unknown) => Promise<void>;
         }).interceptOutboundHttp(
           "cf-bindings.internal",
-          exportsMap.ResourceGateway({ props: { internalSecret: this.internalSecret } })
+          exportsMap.ResourceGateway({ props: { internalSecret } })
         );
       }
 
       const containerEnv: Record<string, string> = {
         CF_BINDINGS_MODE: "gateway",
         CF_BINDINGS_GATEWAY_URL: "http://cf-bindings.internal",
-        CF_INTERNAL_SECRET: this.internalSecret,
-        FLARUM_URL: this.env.FLARUM_URL || originUrl,
+        CF_INTERNAL_SECRET: internalSecret,
         FLARUM_DEBUG: this.env.FLARUM_DEBUG ?? "false",
         FLARUM_AUTO_INSTALL: this.env.FLARUM_AUTO_INSTALL ?? "false",
       };
 
+      if (this.env.FLARUM_URL) containerEnv.FLARUM_URL = this.env.FLARUM_URL;
       if (this.env.FLARUM_TITLE) containerEnv.FLARUM_TITLE = this.env.FLARUM_TITLE;
       if (this.env.FLARUM_ADMIN_USER) containerEnv.FLARUM_ADMIN_USER = this.env.FLARUM_ADMIN_USER;
       if (this.env.FLARUM_ADMIN_EMAIL) containerEnv.FLARUM_ADMIN_EMAIL = this.env.FLARUM_ADMIN_EMAIL;
@@ -305,18 +326,16 @@ export class FlarumContainer extends DurableObject<Env> {
       await this.waitForHealth(container);
       this.ready = true;
     }
-
-    // Renew idle alarm so container sleeps automatically after inactivity.
-    await this.ctx.storage.setAlarm(Date.now() + this.getSleepAfterMs());
-
-    return this.internalSecret;
   }
 
   private async waitForHealth(container: NonNullable<DurableObjectState["container"]>): Promise<void> {
     const port = container.getTcpPort(8080);
-    for (let attempt = 0; attempt < 30; attempt++) {
+    for (let attempt = 0; attempt < 60; attempt++) {
       try {
-        const res = await port.fetch("http://127.0.0.1:8080/_cf_internal/health");
+        const res = await port.fetch("http://127.0.0.1:8080/_cf_internal/health", {
+          signal: AbortSignal.timeout(1500),
+        });
+        await res.body?.cancel();
         if (res.ok) return;
       } catch {
         // Container HTTP server is still booting.
@@ -337,23 +356,51 @@ export class FlarumContainer extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const originUrl = `${url.protocol}//${url.host}`;
-    const secret = await this.ensureRunning(originUrl);
+    const originalProto = (request.headers.get("X-Forwarded-Proto") || url.protocol.replace(":", "")).toLowerCase();
+    const originalHost = request.headers.get("X-Forwarded-Host") || url.host;
 
-    const headers = new Headers(request.headers);
-    if (url.pathname === "/_cf_internal/cron") {
-      headers.set("X-CF-Internal-Secret", secret);
+    try {
+      const secret = await this.ensureRunning();
+
+      const headers = new Headers(request.headers);
+      headers.set("Host", originalHost);
+      headers.set("X-Forwarded-Host", originalHost);
+      headers.set("X-Forwarded-Proto", originalProto);
+      if (url.pathname === "/_cf_internal/cron") {
+        headers.set("X-CF-Internal-Secret", secret);
+      }
+
+      // Cloudflare Containers require plain `http:` when proxying over `getTcpPort()`;
+      // original HTTPS scheme and hostname are preserved via X-Forwarded-* headers.
+      const containerUrl = new URL(request.url);
+      containerUrl.protocol = "http:";
+
+      const forwardReq = new Request(containerUrl.toString(), {
+        method: request.method,
+        headers,
+        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+        redirect: "manual",
+      });
+
+      const port = this.ctx.container!.getTcpPort(8080);
+      return await port.fetch(forwardReq);
+    } catch (err) {
+      if (!this.ctx.container?.running) {
+        this.ready = false;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const stack = err instanceof Error ? err.stack : undefined;
+      console.error(
+        JSON.stringify({
+          event: "container_fetch_error",
+          path: url.pathname,
+          host: originalHost,
+          message,
+          stack,
+        })
+      );
+      throw err;
     }
-
-    const forwardReq = new Request(request.url, {
-      method: request.method,
-      headers,
-      body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
-      redirect: "manual",
-    });
-
-    const port = this.ctx.container!.getTcpPort(8080);
-    return port.fetch(forwardReq);
   }
 }
 
@@ -371,8 +418,12 @@ async function tryServeAssetFromR2(
   if (!url.pathname.startsWith("/assets/")) return null;
 
   const cache = caches.default;
-  const cached = await cache.match(request);
-  if (cached) return cached;
+  try {
+    const cached = await cache.match(request);
+    if (cached) return cached;
+  } catch {
+    // Ignore Cache API lookup errors on unsupported preview contexts.
+  }
 
   const key = decodeURIComponent(url.pathname.slice(1)); // e.g. "assets/forum-abc.js"
   const object = await env.R2.get(key);
@@ -393,7 +444,7 @@ async function tryServeAssetFromR2(
     headers,
   });
 
-  ctx.waitUntil(cache.put(request, response.clone()));
+  ctx.waitUntil(cache.put(request, response.clone()).catch(() => {}));
   return response;
 }
 
@@ -415,44 +466,76 @@ export default {
       return new Response("Forbidden", { status: 403 });
     }
 
-    // 1. Serve assets & avatars directly from Cloudflare R2 at the edge (0 container wake-up!).
-    const r2Asset = await tryServeAssetFromR2(request, env, ctx);
-    if (r2Asset) return r2Asset;
+    try {
+      // 1. Serve assets & avatars directly from Cloudflare R2 at the edge (0 container wake-up!).
+      const r2Asset = await tryServeAssetFromR2(request, env, ctx);
+      if (r2Asset) return r2Asset;
 
-    // 2. Serve unauthenticated guest reads from Cloudflare Edge Cache to keep Container asleep!
-    const guestTtl = Math.max(0, Number.parseInt(env.GUEST_CACHE_TTL_SECONDS ?? "30", 10) || 0);
-    const cacheable = guestTtl > 0 && isGuestCacheable(request, url);
+      // 2. Serve unauthenticated guest reads from Cloudflare Edge Cache to keep Container asleep!
+      const guestTtl = Math.max(0, Number.parseInt(env.GUEST_CACHE_TTL_SECONDS ?? "30", 10) || 0);
+      const cacheable = guestTtl > 0 && isGuestCacheable(request, url);
 
-    if (cacheable) {
-      const cached = await caches.default.match(request);
-      if (cached) {
-        const hitHeaders = new Headers(cached.headers);
-        hitHeaders.set("X-Flarum-Edge", "guest-cache-hit");
-        return new Response(cached.body, { status: cached.status, headers: hitHeaders });
+      if (cacheable) {
+        try {
+          const cached = await caches.default.match(request);
+          if (cached) {
+            const hitHeaders = new Headers(cached.headers);
+            hitHeaders.set("X-Flarum-Edge", "guest-cache-hit");
+            return new Response(cached.body, { status: cached.status, headers: hitHeaders });
+          }
+        } catch {
+          // Ignore Cache API lookup errors on unsupported preview contexts.
+        }
       }
+
+      // 3. Forward dynamic / authenticated request to the scale-to-zero Flarum Container DO.
+      const id = env.FLARUM_CONTAINER.idFromName("flarum-primary");
+      const stub = env.FLARUM_CONTAINER.get(id);
+      const response = await stub.fetch(request);
+
+      // Cache public 200 guest responses that do not set cookies or cache-control: no-store.
+      if (
+        cacheable &&
+        response.status === 200 &&
+        !response.headers.has("Set-Cookie") &&
+        !(response.headers.get("Cache-Control") ?? "").includes("no-store")
+      ) {
+        const headers = new Headers(response.headers);
+        headers.set("Cache-Control", `public, s-maxage=${guestTtl}, stale-while-revalidate=${guestTtl * 2}`);
+        headers.set("X-Flarum-Edge", "container-origin");
+        const toCache = new Response(response.body, { status: response.status, headers });
+        ctx.waitUntil(caches.default.put(request, toCache.clone()).catch(() => {}));
+        return toCache;
+      }
+
+      return response;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const stack = err instanceof Error ? err.stack : undefined;
+      const rayId = request.headers.get("cf-ray") ?? undefined;
+      console.error(
+        JSON.stringify({
+          event: "worker_fetch_error",
+          method: request.method,
+          url: request.url,
+          rayId,
+          message,
+          stack,
+        })
+      );
+      const debug = (env.FLARUM_DEBUG ?? "false").toLowerCase() === "true";
+      return Response.json(
+        {
+          error: "Forum container temporarily unavailable",
+          rayId,
+          ...(debug ? { detail: message } : {}),
+        },
+        {
+          status: 502,
+          headers: { "Cache-Control": "no-store" },
+        }
+      );
     }
-
-    // 3. Forward dynamic / authenticated request to the scale-to-zero Flarum Container DO.
-    const id = env.FLARUM_CONTAINER.idFromName("flarum-primary");
-    const stub = env.FLARUM_CONTAINER.get(id);
-    const response = await stub.fetch(request);
-
-    // Cache public 200 guest responses that do not set cookies or cache-control: no-store.
-    if (
-      cacheable &&
-      response.status === 200 &&
-      !response.headers.has("Set-Cookie") &&
-      !(response.headers.get("Cache-Control") ?? "").includes("no-store")
-    ) {
-      const headers = new Headers(response.headers);
-      headers.set("Cache-Control", `public, s-maxage=${guestTtl}, stale-while-revalidate=${guestTtl * 2}`);
-      headers.set("X-Flarum-Edge", "container-origin");
-      const toCache = new Response(response.body, { status: response.status, headers });
-      ctx.waitUntil(caches.default.put(request, toCache.clone()));
-      return toCache;
-    }
-
-    return response;
   },
 
   /**
@@ -479,10 +562,15 @@ export default {
       return;
     }
 
-    console.log(JSON.stringify({ event: "cron_waking_container", pendingJobs, isHourlyMaintenance }));
-    const id = env.FLARUM_CONTAINER.idFromName("flarum-primary");
-    const stub = env.FLARUM_CONTAINER.get(id);
-    const res = await stub.fetch("https://flarum.internal/_cf_internal/cron", { method: "POST" });
-    console.log(JSON.stringify({ event: "cron_completed", status: res.status }));
+    try {
+      console.log(JSON.stringify({ event: "cron_waking_container", pendingJobs, isHourlyMaintenance }));
+      const id = env.FLARUM_CONTAINER.idFromName("flarum-primary");
+      const stub = env.FLARUM_CONTAINER.get(id);
+      const res = await stub.fetch("http://flarum.internal/_cf_internal/cron", { method: "POST" });
+      console.log(JSON.stringify({ event: "cron_completed", status: res.status }));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(JSON.stringify({ event: "cron_error", message }));
+    }
   },
 } satisfies ExportedHandler<Env>;

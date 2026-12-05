@@ -4,6 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-27",
   "compatibility_flags": ["nodejs_compat"],
+  "upload_source_maps": true,
 
   // Cloudflare Containers (PHP 8.5 + FrankenPHP) — scale-to-zero!
   // Default `lite` (256 MiB RAM, 2 GB disk) fits comfortably inside the Workers Paid ($5/mo)
@@ -83,8 +84,8 @@
       "head_sampling_rate": 0.1,
       "persist": true
     },
-    "issue_detection": {
+    "issues": {
       "enabled": true
     }
-  },
+  }
 }
