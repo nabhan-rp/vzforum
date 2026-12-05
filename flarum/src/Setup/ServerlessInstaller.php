@@ -152,8 +152,13 @@ class ServerlessInstaller
             return;
         }
 
-        $uid = (int) $existing->id;
-        $db->table('group_user')->updateOrInsert([
+        $uid = (int) (is_array($existing) ? $existing['id'] : $existing->id);
+        $db->table('users')->where('id', $uid)->update([
+            'username' => $adminUsername,
+            'email' => $adminEmail,
+            'password' => password_hash($adminPassword, PASSWORD_BCRYPT),
+        ]);
+        $db->table('group_user')->insertOrIgnore([
             'user_id' => $uid,
             'group_id' => Group::ADMINISTRATOR_ID,
         ]);
@@ -264,6 +269,14 @@ class ServerlessInstaller
             $this->basePath.'/public/assets' => 'assets',
         ];
 
+        // Publish Flarum 2.0 XSLT polyfill directory (`xslt-polyfill.min.js`) for modern browsers.
+        if (class_exists(XsltPolyfill::class) && method_exists(XsltPolyfill::class, 'findSource')) {
+            $xsltSourceDir = XsltPolyfill::findSource();
+            if (is_string($xsltSourceDir) && is_dir($xsltSourceDir)) {
+                $sources[$xsltSourceDir] = 'assets/xslt-polyfill';
+            }
+        }
+
         foreach ($sources as $dir => $targetPrefix) {
             if (! is_dir($dir)) {
                 continue;
@@ -283,19 +296,6 @@ class ServerlessInstaller
                 $contents = file_get_contents($file->getPathname());
                 if ($contents !== false) {
                     $this->client->r2Put($key, $contents, $this->guessMime($file->getFilename()));
-                }
-            }
-        }
-
-        // Publish Flarum 2.0 XSLT polyfill assets required by modern browsers without native XSLTProcessor.
-        if (class_exists(XsltPolyfill::class) && ($xsltSourceDir = XsltPolyfill::findSource())) {
-            foreach (XsltPolyfill::FILES as $source => $target) {
-                $fullPath = $xsltSourceDir.'/'.$source;
-                if (is_file($fullPath)) {
-                    $contents = file_get_contents($fullPath);
-                    if ($contents !== false) {
-                        $this->client->r2Put('assets/'.ltrim($target, '/'), $contents, $this->guessMime($fullPath));
-                    }
                 }
             }
         }
