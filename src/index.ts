@@ -268,9 +268,15 @@ export class FlarumContainer extends DurableObject<Env> {
     container: NonNullable<DurableObjectState["container"]>
   ): Promise<void> {
     if ("setInactivityTimeout" in container && typeof container.setInactivityTimeout === "function") {
-      await (container as unknown as {
-        setInactivityTimeout: (durationMs: number) => Promise<void>;
-      }).setInactivityTimeout(this.getSleepAfterMs());
+      try {
+        await (container as unknown as {
+          setInactivityTimeout: (durationMs: number) => Promise<void>;
+        }).setInactivityTimeout(this.getSleepAfterMs());
+      } catch {
+        if (!container.running) {
+          this.ready = false;
+        }
+      }
     }
   }
 
@@ -354,6 +360,12 @@ export class FlarumContainer extends DurableObject<Env> {
       if (this.env.FLARUM_ADMIN_PASSWORD) containerEnv.FLARUM_ADMIN_PASSWORD = this.env.FLARUM_ADMIN_PASSWORD;
       if (this.env.FLARUM_MAIL_FROM) containerEnv.FLARUM_MAIL_FROM = this.env.FLARUM_MAIL_FROM;
       if (this.env.CF_R2_PUBLIC_URL) containerEnv.CF_R2_PUBLIC_URL = this.env.CF_R2_PUBLIC_URL;
+      if (this.env.AUTH0_DOMAIN) containerEnv.AUTH0_DOMAIN = this.env.AUTH0_DOMAIN;
+      if (this.env.AUTH0_CLIENT_ID) containerEnv.AUTH0_CLIENT_ID = this.env.AUTH0_CLIENT_ID;
+      if (this.env.AUTH0_CLIENT_SECRET) containerEnv.AUTH0_CLIENT_SECRET = this.env.AUTH0_CLIENT_SECRET;
+      if (this.env.AUTH0_BUTTON_LABEL) containerEnv.AUTH0_BUTTON_LABEL = this.env.AUTH0_BUTTON_LABEL;
+      if (this.env.AUTH0_AUTO_REGISTER) containerEnv.AUTH0_AUTO_REGISTER = this.env.AUTH0_AUTO_REGISTER;
+      if (this.env.AUTH0_SCOPES) containerEnv.AUTH0_SCOPES = this.env.AUTH0_SCOPES;
 
       container.start({
         enableInternet: true,
@@ -410,53 +422,82 @@ export class FlarumContainer extends DurableObject<Env> {
     }
   }
 
+  private isTransientContainerStopError(err: unknown): boolean {
+    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+    return (
+      msg.includes("not running") ||
+      msg.includes("just exited") ||
+      msg.includes("container exited") ||
+      msg.includes("connection refused") ||
+      msg.includes("network connection lost") ||
+      msg.includes("disconnected")
+    );
+  }
+
+  private buildContainerRequest(
+    request: Request,
+    url: URL,
+    originalHost: string,
+    originalProto: string,
+    secret: string
+  ): Request {
+    const headers = new Headers(request.headers);
+    headers.set("Host", originalHost);
+    headers.set("X-Forwarded-Host", originalHost);
+    headers.set("X-Forwarded-Proto", originalProto);
+    if (url.pathname === "/_cf_internal/cron") {
+      headers.set("X-CF-Internal-Secret", secret);
+    }
+
+    // Cloudflare Containers require plain `http:` when proxying over `getTcpPort()`;
+    // original HTTPS scheme and hostname are preserved via X-Forwarded-* headers.
+    const containerUrl = new URL(request.url);
+    containerUrl.protocol = "http:";
+
+    return new Request(containerUrl.toString(), {
+      method: request.method,
+      headers,
+      body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+      redirect: "manual",
+    });
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const originalProto = (request.headers.get("X-Forwarded-Proto") || url.protocol.replace(":", "")).toLowerCase();
     const originalHost = request.headers.get("X-Forwarded-Host") || url.host;
+    const isIdempotentNoBody = request.method === "GET" || request.method === "HEAD";
 
-    try {
-      const secret = await this.ensureRunning();
-
-      const headers = new Headers(request.headers);
-      headers.set("Host", originalHost);
-      headers.set("X-Forwarded-Host", originalHost);
-      headers.set("X-Forwarded-Proto", originalProto);
-      if (url.pathname === "/_cf_internal/cron") {
-        headers.set("X-CF-Internal-Secret", secret);
-      }
-
-      // Cloudflare Containers require plain `http:` when proxying over `getTcpPort()`;
-      // original HTTPS scheme and hostname are preserved via X-Forwarded-* headers.
-      const containerUrl = new URL(request.url);
-      containerUrl.protocol = "http:";
-
-      const forwardReq = new Request(containerUrl.toString(), {
-        method: request.method,
-        headers,
-        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
-        redirect: "manual",
-      });
-
-      const port = this.ctx.container!.getTcpPort(8080);
-      return await port.fetch(forwardReq);
-    } catch (err) {
-      if (!this.ctx.container?.running) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let bodySent = false;
+      try {
+        const secret = await this.ensureRunning();
+        const forwardReq = this.buildContainerRequest(request, url, originalHost, originalProto, secret);
+        bodySent = !isIdempotentNoBody;
+        const port = this.ctx.container!.getTcpPort(8080);
+        return await port.fetch(forwardReq);
+      } catch (err) {
         this.ready = false;
+        if (attempt === 0 && !bodySent && this.isTransientContainerStopError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          continue;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        const stack = err instanceof Error ? err.stack : undefined;
+        console.error(
+          JSON.stringify({
+            event: "container_fetch_error",
+            path: url.pathname,
+            host: originalHost,
+            message,
+            stack,
+          })
+        );
+        throw err;
       }
-      const message = err instanceof Error ? err.message : String(err);
-      const stack = err instanceof Error ? err.stack : undefined;
-      console.error(
-        JSON.stringify({
-          event: "container_fetch_error",
-          path: url.pathname,
-          host: originalHost,
-          message,
-          stack,
-        })
-      );
-      throw err;
     }
+
+    throw new Error("Unreachable container retry loop");
   }
 }
 
@@ -506,7 +547,16 @@ async function tryServeAssetFromR2(
 
 function isGuestCacheable(request: Request, url: URL): boolean {
   if (request.method !== "GET") return false;
-  if (url.pathname.startsWith("/admin") || url.pathname.startsWith("/_cf_internal")) return false;
+  if (
+    url.pathname.startsWith("/admin") ||
+    url.pathname.startsWith("/auth/") ||
+    url.pathname.startsWith("/_cf_internal")
+  ) {
+    return false;
+  }
+  if (url.searchParams.has("_flarum_auth") || url.searchParams.has("_flarum_linked")) {
+    return false;
+  }
   const cookie = request.headers.get("Cookie") ?? "";
   if (cookie.includes("flarum_session=") || cookie.includes("flarum_remember=")) return false;
   if (request.headers.has("Authorization")) return false;

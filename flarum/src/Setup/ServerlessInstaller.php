@@ -97,6 +97,7 @@ class ServerlessInstaller
 
         $coreMigrationsPath = $this->basePath.'/vendor/flarum/core/migrations';
         $migrator->run($coreMigrationsPath);
+        self::seedCoreDefaultPermissions($db);
 
         // 2. Seed Flarum default settings (deferring `version` commit until all steps succeed
         //    so interrupted setups remain safely resumable).
@@ -317,5 +318,40 @@ class ServerlessInstaller
             'webp' => 'image/webp',
             default => 'application/octet-stream',
         };
+    }
+
+    /**
+     * Re-seed Flarum v2.0 core default `group_permission` rows (`viewForum`, `startDiscussion`,
+     * `discussion.reply`, `searchUsers`, etc.) that SQLite/D1 `ON DELETE CASCADE` wipes when
+     * later core migrations rebuild the `groups` table.
+     */
+    public static function seedCoreDefaultPermissions(ConnectionInterface $db): void
+    {
+        $now = Carbon::now();
+        $rows = [
+            ['permission' => 'viewForum', 'group_id' => Group::GUEST_ID],
+            ['permission' => 'startDiscussion', 'group_id' => Group::MEMBER_ID],
+            ['permission' => 'discussion.reply', 'group_id' => Group::MEMBER_ID],
+            ['permission' => 'searchUsers', 'group_id' => Group::MEMBER_ID],
+            ['permission' => 'user.editAvatar', 'group_id' => Group::MEMBER_ID],
+            ['permission' => 'discussion.hide', 'group_id' => Group::MODERATOR_ID],
+            ['permission' => 'discussion.editPosts', 'group_id' => Group::MODERATOR_ID],
+            ['permission' => 'discussion.hidePosts', 'group_id' => Group::MODERATOR_ID],
+            ['permission' => 'discussion.rename', 'group_id' => Group::MODERATOR_ID],
+            ['permission' => 'discussion.viewIpsPosts', 'group_id' => Group::MODERATOR_ID],
+            ['permission' => 'user.viewLastSeenAt', 'group_id' => Group::MODERATOR_ID],
+        ];
+
+        foreach ($rows as $row) {
+            if ($db->table('groups')->where('id', $row['group_id'])->doesntExist()) {
+                continue;
+            }
+
+            $db->table('group_permission')->insertOrIgnore([
+                'group_id' => $row['group_id'],
+                'permission' => $row['permission'],
+                'created_at' => $now,
+            ]);
+        }
     }
 }

@@ -8,6 +8,9 @@
  */
 
 use Flarum\Extend;
+use FlarumServerless\Auth\Auth0CallbackController;
+use FlarumServerless\Auth\Auth0ForumContent;
+use FlarumServerless\Auth\Auth0RedirectController;
 use FlarumServerless\Filesystem\R2FilesystemDriver;
 use FlarumServerless\Mail\CloudflareEmailDriver;
 use FlarumServerless\ServerlessServiceProvider;
@@ -29,4 +32,12 @@ return [
     // Send transactional email via Cloudflare Worker email gateway (no sendmail required).
     (new Extend\Mail())
         ->driver('cloudflare-email', CloudflareEmailDriver::class),
+
+    // Optional Auth0 / OIDC SSO routes & Login Modal button (auto-enabled when AUTH0_DOMAIN + AUTH0_CLIENT_ID are set).
+    (new Extend\Routes('forum'))
+        ->get('/auth/auth0', 'auth.auth0', Auth0RedirectController::class)
+        ->get('/auth/auth0/callback', 'auth.auth0.callback', Auth0CallbackController::class),
+
+    (new Extend\Frontend('forum'))
+        ->content(Auth0ForumContent::class),
 ];

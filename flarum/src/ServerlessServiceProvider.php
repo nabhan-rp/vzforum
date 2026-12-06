@@ -17,6 +17,9 @@ use Flarum\Formatter\Formatter;
 use Flarum\Foundation\AbstractServiceProvider;
 use Flarum\Foundation\Config;
 use Flarum\Foundation\Paths;
+use Flarum\Group\PermissionCache;
+use Flarum\Settings\SettingsRepositoryInterface;
+use FlarumServerless\Auth\Auth0Config;
 use FlarumServerless\Bridge\CloudflareBindingsClient;
 use FlarumServerless\Cache\KvCacheStore;
 use FlarumServerless\Database\D1Connection;
@@ -25,6 +28,7 @@ use FlarumServerless\Filesystem\R2FilesystemDriver;
 use FlarumServerless\Formatter\ServerlessFormatter;
 use FlarumServerless\Mail\CloudflareEmailDriver;
 use FlarumServerless\Session\KvSessionDriver;
+use FlarumServerless\Setup\ServerlessInstaller;
 use Illuminate\Cache\Repository as CacheRepository;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Contracts\Cache\Store;
@@ -57,6 +61,10 @@ class ServerlessServiceProvider extends AbstractServiceProvider
             return new CloudflareBindingsClient();
         });
 
+        $this->container->singleton(Auth0Config::class, function (Container $container): Auth0Config {
+            return new Auth0Config($container->make(SettingsRepositoryInterface::class));
+        });
+
         /** @var CloudflareBindingsClient $client */
         $client = $this->container->make(CloudflareBindingsClient::class);
 
@@ -67,6 +75,26 @@ class ServerlessServiceProvider extends AbstractServiceProvider
             $this->registerServerlessFormatter($client);
             $this->registerServerlessDrivers();
             $this->registerStderrLogger();
+        }
+    }
+
+    public function boot(
+        SettingsRepositoryInterface $settings,
+        ConnectionInterface $db,
+        CloudflareBindingsClient $client
+    ): void {
+        if ($client->isLocal() || $settings->get('serverless.core_permissions_seeded') === '1') {
+            return;
+        }
+
+        try {
+            ServerlessInstaller::seedCoreDefaultPermissions($db);
+            $settings->set('serverless.core_permissions_seeded', '1');
+            if ($this->container->bound(PermissionCache::class)) {
+                $this->container->make(PermissionCache::class)->clear();
+            }
+        } catch (\Throwable) {
+            // Non-fatal during early boot or read-only maintenance states.
         }
     }
 
