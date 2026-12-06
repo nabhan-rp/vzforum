@@ -13,12 +13,16 @@ namespace FlarumServerless;
 
 use Flarum\Database\DatabaseMigrationRepository;
 use Flarum\Database\MigrationRepositoryInterface;
+use Flarum\Formatter\Formatter;
 use Flarum\Foundation\AbstractServiceProvider;
+use Flarum\Foundation\Config;
+use Flarum\Foundation\Paths;
 use FlarumServerless\Bridge\CloudflareBindingsClient;
 use FlarumServerless\Cache\KvCacheStore;
 use FlarumServerless\Database\D1Connection;
 use FlarumServerless\Database\D1Pdo;
 use FlarumServerless\Filesystem\R2FilesystemDriver;
+use FlarumServerless\Formatter\ServerlessFormatter;
 use FlarumServerless\Mail\CloudflareEmailDriver;
 use FlarumServerless\Session\KvSessionDriver;
 use Illuminate\Cache\Repository as CacheRepository;
@@ -56,10 +60,11 @@ class ServerlessServiceProvider extends AbstractServiceProvider
         /** @var CloudflareBindingsClient $client */
         $client = $this->container->make(CloudflareBindingsClient::class);
 
-        // 1. Register Cloudflare D1 database, KV cache/session, R2 disks, and Email drivers in serverless mode.
+        // 1. Register Cloudflare D1 database, KV cache/session, R2 disks, Formatter, and Email drivers in serverless mode.
         if (! $client->isLocal()) {
             $this->registerD1Database($client);
             $this->registerKvCache($client);
+            $this->registerServerlessFormatter($client);
             $this->registerServerlessDrivers();
             $this->registerStderrLogger();
         }
@@ -164,6 +169,21 @@ class ServerlessServiceProvider extends AbstractServiceProvider
         });
         $this->container->alias('cache.store', Repository::class);
         $this->container->alias('cache.store', CacheRepository::class);
+    }
+
+    private function registerServerlessFormatter(CloudflareBindingsClient $client): void
+    {
+        $this->container->singleton('flarum.formatter', function (Container $container) use ($client): ServerlessFormatter {
+            return new ServerlessFormatter(
+                new CacheRepository($container->make('cache.filestore')),
+                $container->make(Paths::class)->storage.'/formatter',
+                $container->make(Config::class),
+                $client
+            );
+        });
+
+        $this->container->alias('flarum.formatter', Formatter::class);
+        $this->container->alias('flarum.formatter', ServerlessFormatter::class);
     }
 
     private function registerStderrLogger(): void

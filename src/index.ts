@@ -245,9 +245,51 @@ export class FlarumContainer extends DurableObject<Env> {
   private ready = false;
   private startupPromise: Promise<void> | null = null;
 
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const container = ctx.container;
+    if (container?.running) {
+      void ctx.blockConcurrencyWhile(async () => {
+        const storedSecret = await ctx.storage.get<string>("internalSecret");
+        if (storedSecret) {
+          this.internalSecret = storedSecret;
+        }
+        await this.applyInactivityTimeout(container);
+      });
+    }
+  }
+
   private getSleepAfterMs(): number {
     const raw = Number.parseInt(this.env.CONTAINER_SLEEP_AFTER_SECONDS ?? "180", 10);
     return Math.max(30, Number.isFinite(raw) ? raw : 180) * 1000;
+  }
+
+  private async applyInactivityTimeout(
+    container: NonNullable<DurableObjectState["container"]>
+  ): Promise<void> {
+    if ("setInactivityTimeout" in container && typeof container.setInactivityTimeout === "function") {
+      await (container as unknown as {
+        setInactivityTimeout: (durationMs: number) => Promise<void>;
+      }).setInactivityTimeout(this.getSleepAfterMs());
+    }
+  }
+
+  private async registerGatewayIntercept(
+    container: NonNullable<DurableObjectState["container"]>,
+    internalSecret: string
+  ): Promise<void> {
+    const exportsMap = (this.ctx as unknown as {
+      exports?: { ResourceGateway?: (opts: { props: GatewayProps }) => unknown };
+    }).exports;
+
+    if (exportsMap?.ResourceGateway && "interceptOutboundHttp" in container) {
+      await (container as unknown as {
+        interceptOutboundHttp: (host: string, entrypoint: unknown) => Promise<void>;
+      }).interceptOutboundHttp(
+        "cf-bindings.internal",
+        exportsMap.ResourceGateway({ props: { internalSecret } })
+      );
+    }
   }
 
   private async ensureRunning(): Promise<string> {
@@ -256,47 +298,46 @@ export class FlarumContainer extends DurableObject<Env> {
       throw new Error("Cloudflare Container runtime is not attached to this Durable Object.");
     }
 
-    if (!this.internalSecret) {
-      this.internalSecret = crypto.randomUUID();
-    }
-
-    if (!container.running || !this.ready) {
+    if (!container.running || !this.ready || !this.internalSecret) {
       if (!this.startupPromise) {
-        const secret = this.internalSecret;
-        this.startupPromise = this.bootAndWait(container, secret).finally(() => {
+        this.startupPromise = this.bootAndWait(container).finally(() => {
           this.startupPromise = null;
         });
       }
       await this.startupPromise;
     }
 
-    // Renew idle alarm so container sleeps automatically after inactivity.
-    await this.ctx.storage.setAlarm(Date.now() + this.getSleepAfterMs());
+    const sleepAfterMs = this.getSleepAfterMs();
+    await Promise.all([
+      this.applyInactivityTimeout(container),
+      this.ctx.storage.setAlarm(Date.now() + sleepAfterMs),
+    ]);
 
-    return this.internalSecret;
+    return this.internalSecret!;
   }
 
   private async bootAndWait(
-    container: NonNullable<DurableObjectState["container"]>,
-    internalSecret: string
+    container: NonNullable<DurableObjectState["container"]>
   ): Promise<void> {
+    if (container.running && !this.internalSecret) {
+      const storedSecret = await this.ctx.storage.get<string>("internalSecret");
+      if (storedSecret) {
+        this.internalSecret = storedSecret;
+      } else {
+        this.ready = false;
+        await container.destroy();
+      }
+    }
+
     if (!container.running) {
       this.ready = false;
+      const internalSecret = crypto.randomUUID();
+      this.internalSecret = internalSecret;
+      await this.ctx.storage.put("internalSecret", internalSecret);
 
       // Intercept outbound HTTP requests from PHP to `http://cf-bindings.internal`
       // and route them securely into ResourceGateway with zero API tokens!
-      const exportsMap = (this.ctx as unknown as {
-        exports?: { ResourceGateway?: (opts: { props: GatewayProps }) => unknown };
-      }).exports;
-
-      if (exportsMap?.ResourceGateway && "interceptOutboundHttp" in container) {
-        await (container as unknown as {
-          interceptOutboundHttp: (host: string, entrypoint: unknown) => Promise<void>;
-        }).interceptOutboundHttp(
-          "cf-bindings.internal",
-          exportsMap.ResourceGateway({ props: { internalSecret } })
-        );
-      }
+      await this.registerGatewayIntercept(container, internalSecret);
 
       const containerEnv: Record<string, string> = {
         CF_BINDINGS_MODE: "gateway",
@@ -319,12 +360,27 @@ export class FlarumContainer extends DurableObject<Env> {
         env: containerEnv,
       });
 
+      await this.applyInactivityTimeout(container);
+
       console.log(JSON.stringify({ event: "container_starting", sleepAfterMs: this.getSleepAfterMs() }));
+    } else if (this.internalSecret) {
+      await this.registerGatewayIntercept(container, this.internalSecret);
+      await this.applyInactivityTimeout(container);
     }
 
     if (!this.ready) {
-      await this.waitForHealth(container);
-      this.ready = true;
+      try {
+        await this.waitForHealth(container);
+        this.ready = true;
+      } catch (err) {
+        this.ready = false;
+        try {
+          await container.destroy();
+        } catch {
+          // Ignore destroy failure during recovery.
+        }
+        throw err;
+      }
     }
   }
 

@@ -46,9 +46,32 @@ class KvCacheStore implements Store
             return null;
         }
 
+        if (self::containsIncompleteClass($value)) {
+            $this->client->kvDelete($fullKey);
+
+            return null;
+        }
+
         $this->memoryL1[$fullKey] = $value;
 
         return $value;
+    }
+
+    private static function containsIncompleteClass(mixed $value, int $depth = 0): bool
+    {
+        if ($value instanceof \__PHP_Incomplete_Class) {
+            return true;
+        }
+
+        if (is_array($value) && $depth < 4) {
+            foreach ($value as $item) {
+                if (self::containsIncompleteClass($item, $depth + 1)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public function many(array $keys)
