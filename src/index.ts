@@ -322,16 +322,58 @@ export class FlarumContainer extends DurableObject<Env> {
     return this.internalSecret!;
   }
 
+  private buildRuntimeEnv(internalSecret: string): Record<string, string> {
+    const containerEnv: Record<string, string> = {
+      CF_BINDINGS_MODE: "gateway",
+      CF_BINDINGS_GATEWAY_URL: "http://cf-bindings.internal",
+      CF_INTERNAL_SECRET: internalSecret,
+      FLARUM_DEBUG: this.env.FLARUM_DEBUG ?? "false",
+      FLARUM_AUTO_INSTALL: this.env.FLARUM_AUTO_INSTALL ?? "false",
+    };
+
+    if (this.env.FLARUM_URL) containerEnv.FLARUM_URL = this.env.FLARUM_URL;
+    if (this.env.FLARUM_TITLE) containerEnv.FLARUM_TITLE = this.env.FLARUM_TITLE;
+    if (this.env.FLARUM_ADMIN_USER) containerEnv.FLARUM_ADMIN_USER = this.env.FLARUM_ADMIN_USER;
+    if (this.env.FLARUM_ADMIN_EMAIL) containerEnv.FLARUM_ADMIN_EMAIL = this.env.FLARUM_ADMIN_EMAIL;
+    if (this.env.FLARUM_ADMIN_PASSWORD) containerEnv.FLARUM_ADMIN_PASSWORD = this.env.FLARUM_ADMIN_PASSWORD;
+    if (this.env.FLARUM_MAIL_FROM) containerEnv.FLARUM_MAIL_FROM = this.env.FLARUM_MAIL_FROM;
+    if (this.env.CF_R2_PUBLIC_URL) containerEnv.CF_R2_PUBLIC_URL = this.env.CF_R2_PUBLIC_URL;
+    if (this.env.AUTH0_DOMAIN) containerEnv.AUTH0_DOMAIN = this.env.AUTH0_DOMAIN;
+    if (this.env.AUTH0_CLIENT_ID) containerEnv.AUTH0_CLIENT_ID = this.env.AUTH0_CLIENT_ID;
+    if (this.env.AUTH0_CLIENT_SECRET) containerEnv.AUTH0_CLIENT_SECRET = this.env.AUTH0_CLIENT_SECRET;
+    if (this.env.AUTH0_BUTTON_LABEL) containerEnv.AUTH0_BUTTON_LABEL = this.env.AUTH0_BUTTON_LABEL;
+    if (this.env.AUTH0_AUTO_REGISTER) containerEnv.AUTH0_AUTO_REGISTER = this.env.AUTH0_AUTO_REGISTER;
+    if (this.env.AUTH0_SCOPES) containerEnv.AUTH0_SCOPES = this.env.AUTH0_SCOPES;
+
+    return containerEnv;
+  }
+
+  private async computeEnvFingerprint(): Promise<string> {
+    const sample = this.buildRuntimeEnv("fingerprint");
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(sample)));
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
   private async bootAndWait(
     container: NonNullable<DurableObjectState["container"]>
   ): Promise<void> {
-    if (container.running && !this.internalSecret) {
-      const storedSecret = await this.ctx.storage.get<string>("internalSecret");
-      if (storedSecret) {
-        this.internalSecret = storedSecret;
-      } else {
+    const desiredFingerprint = await this.computeEnvFingerprint();
+
+    if (container.running) {
+      const [storedSecret, storedFingerprint] = await Promise.all([
+        this.internalSecret ? Promise.resolve(this.internalSecret) : this.ctx.storage.get<string>("internalSecret"),
+        this.ctx.storage.get<string>("envFingerprint"),
+      ]);
+
+      // Restart container automatically if Worker vars/secrets (e.g. AUTH0_CLIENT_SECRET) changed!
+      if (!storedSecret || storedFingerprint !== desiredFingerprint) {
         this.ready = false;
+        this.internalSecret = null;
         await container.destroy();
+      } else {
+        this.internalSecret = storedSecret;
       }
     }
 
@@ -339,33 +381,16 @@ export class FlarumContainer extends DurableObject<Env> {
       this.ready = false;
       const internalSecret = crypto.randomUUID();
       this.internalSecret = internalSecret;
-      await this.ctx.storage.put("internalSecret", internalSecret);
+      await Promise.all([
+        this.ctx.storage.put("internalSecret", internalSecret),
+        this.ctx.storage.put("envFingerprint", desiredFingerprint),
+      ]);
 
       // Intercept outbound HTTP requests from PHP to `http://cf-bindings.internal`
       // and route them securely into ResourceGateway with zero API tokens!
       await this.registerGatewayIntercept(container, internalSecret);
 
-      const containerEnv: Record<string, string> = {
-        CF_BINDINGS_MODE: "gateway",
-        CF_BINDINGS_GATEWAY_URL: "http://cf-bindings.internal",
-        CF_INTERNAL_SECRET: internalSecret,
-        FLARUM_DEBUG: this.env.FLARUM_DEBUG ?? "false",
-        FLARUM_AUTO_INSTALL: this.env.FLARUM_AUTO_INSTALL ?? "false",
-      };
-
-      if (this.env.FLARUM_URL) containerEnv.FLARUM_URL = this.env.FLARUM_URL;
-      if (this.env.FLARUM_TITLE) containerEnv.FLARUM_TITLE = this.env.FLARUM_TITLE;
-      if (this.env.FLARUM_ADMIN_USER) containerEnv.FLARUM_ADMIN_USER = this.env.FLARUM_ADMIN_USER;
-      if (this.env.FLARUM_ADMIN_EMAIL) containerEnv.FLARUM_ADMIN_EMAIL = this.env.FLARUM_ADMIN_EMAIL;
-      if (this.env.FLARUM_ADMIN_PASSWORD) containerEnv.FLARUM_ADMIN_PASSWORD = this.env.FLARUM_ADMIN_PASSWORD;
-      if (this.env.FLARUM_MAIL_FROM) containerEnv.FLARUM_MAIL_FROM = this.env.FLARUM_MAIL_FROM;
-      if (this.env.CF_R2_PUBLIC_URL) containerEnv.CF_R2_PUBLIC_URL = this.env.CF_R2_PUBLIC_URL;
-      if (this.env.AUTH0_DOMAIN) containerEnv.AUTH0_DOMAIN = this.env.AUTH0_DOMAIN;
-      if (this.env.AUTH0_CLIENT_ID) containerEnv.AUTH0_CLIENT_ID = this.env.AUTH0_CLIENT_ID;
-      if (this.env.AUTH0_CLIENT_SECRET) containerEnv.AUTH0_CLIENT_SECRET = this.env.AUTH0_CLIENT_SECRET;
-      if (this.env.AUTH0_BUTTON_LABEL) containerEnv.AUTH0_BUTTON_LABEL = this.env.AUTH0_BUTTON_LABEL;
-      if (this.env.AUTH0_AUTO_REGISTER) containerEnv.AUTH0_AUTO_REGISTER = this.env.AUTH0_AUTO_REGISTER;
-      if (this.env.AUTH0_SCOPES) containerEnv.AUTH0_SCOPES = this.env.AUTH0_SCOPES;
+      const containerEnv = this.buildRuntimeEnv(internalSecret);
 
       container.start({
         enableInternet: true,
@@ -554,7 +579,11 @@ function isGuestCacheable(request: Request, url: URL): boolean {
   ) {
     return false;
   }
-  if (url.searchParams.has("_flarum_auth") || url.searchParams.has("_flarum_linked")) {
+  if (
+    url.searchParams.has("_flarum_auth") ||
+    url.searchParams.has("_flarum_linked") ||
+    url.searchParams.has("_auth0_error")
+  ) {
     return false;
   }
   const cookie = request.headers.get("Cookie") ?? "";

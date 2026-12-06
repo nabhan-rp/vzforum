@@ -51,6 +51,11 @@ class Auth0CallbackController implements RequestHandlerInterface
         /** @var Session|null $session */
         $session = $request->getAttribute('session');
         $saved = $session?->pull('auth0_oauth');
+
+        if (! is_array($saved)) {
+            $saved = $this->readSignedTxCookie($request);
+        }
+
         $returnTo = is_array($saved)
             ? Auth0Config::sanitizeReturnTo($saved['return_to'] ?? '/')
             : '/';
@@ -58,12 +63,19 @@ class Auth0CallbackController implements RequestHandlerInterface
         $query = $request->getQueryParams();
 
         if (! empty($query['error'])) {
+            $errCode = (string) $query['error'];
             $this->logger->warning('Auth0 OAuth returned error', [
-                'error' => (string) $query['error'],
+                'error' => $errCode,
                 'description' => (string) ($query['error_description'] ?? ''),
             ]);
 
-            return new RedirectResponse($returnTo);
+            if ($errCode === 'access_denied') {
+                return $this->withClearedTxCookie(new RedirectResponse($returnTo));
+            }
+
+            return $this->withClearedTxCookie(
+                new RedirectResponse($this->appendQueryParam($returnTo, '_auth0_error', 'provider_error'))
+            );
         }
 
         $providedState = (string) ($query['state'] ?? '');
@@ -81,7 +93,9 @@ class Auth0CallbackController implements RequestHandlerInterface
         ) {
             $this->logger->warning('Auth0 OAuth state or code validation failed');
 
-            return new RedirectResponse($returnTo);
+            return $this->withClearedTxCookie(
+                new RedirectResponse($this->appendQueryParam($returnTo, '_auth0_error', 'invalid_state'))
+            );
         }
 
         try {
@@ -109,7 +123,7 @@ class Auth0CallbackController implements RequestHandlerInterface
                 $this->ensureAutoRegisteredUser($sub, $email, $suggestedUsername);
             }
 
-            return $this->response->make(
+            $authResponse = $this->response->make(
                 self::PROVIDER,
                 $sub,
                 static function (Registration $registration) use ($email, $emailVerified, $suggestedUsername, $picture, $profile): void {
@@ -131,13 +145,74 @@ class Auth0CallbackController implements RequestHandlerInterface
                 },
                 $returnTo
             );
+
+            return $this->withClearedTxCookie($authResponse);
         } catch (\Throwable $e) {
             $this->logger->error('Auth0 SSO callback failed: '.$e->getMessage(), [
                 'exception' => $e::class,
             ]);
 
-            return new RedirectResponse($returnTo);
+            $reason = ($this->config->clientSecret() === '' && str_contains($e->getMessage(), 'HTTP 401'))
+                ? 'missing_secret'
+                : 'exchange_failed';
+
+            return $this->withClearedTxCookie(
+                new RedirectResponse($this->appendQueryParam($returnTo, '_auth0_error', $reason))
+            );
         }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function readSignedTxCookie(ServerRequestInterface $request): ?array
+    {
+        $secret = $this->config->clientSecret();
+        if ($secret === '') {
+            return null;
+        }
+
+        $cookies = $request->getCookieParams();
+        $raw = $cookies[Auth0RedirectController::TX_COOKIE] ?? null;
+        if (! is_string($raw) || ! str_contains($raw, '.')) {
+            return null;
+        }
+
+        [$encoded, $sig] = explode('.', $raw, 2);
+        $expectedSig = hash_hmac('sha256', $encoded, $secret);
+        if (! hash_equals($expectedSig, $sig)) {
+            return null;
+        }
+
+        $padded = strtr($encoded, '-_', '+/');
+        $rem = strlen($padded) % 4;
+        if ($rem > 0) {
+            $padded .= str_repeat('=', 4 - $rem);
+        }
+
+        $json = base64_decode($padded, true);
+        if ($json === false) {
+            return null;
+        }
+
+        $decoded = json_decode($json, true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    private function withClearedTxCookie(ResponseInterface $response): ResponseInterface
+    {
+        return $response->withAddedHeader(
+            'Set-Cookie',
+            sprintf('%s=; Path=/auth/auth0; Max-Age=0; Secure; HttpOnly; SameSite=Lax', Auth0RedirectController::TX_COOKIE)
+        );
+    }
+
+    private function appendQueryParam(string $url, string $key, string $value): string
+    {
+        $sep = str_contains($url, '?') ? '&' : '?';
+
+        return $url.$sep.rawurlencode($key).'='.rawurlencode($value);
     }
 
     /**
@@ -258,7 +333,7 @@ class Auth0CallbackController implements RequestHandlerInterface
             }
         }
 
-        return 'user_'. strtolower(Str::random(6));
+        return 'user_'.strtolower(Str::random(6));
     }
 
     private function ensureAutoRegisteredUser(string $sub, string $email, string $baseUsername): void

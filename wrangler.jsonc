@@ -61,7 +61,10 @@
     "CONTAINER_SLEEP_AFTER_SECONDS": "120",
     "GUEST_CACHE_TTL_SECONDS": "30",
     "FLARUM_DEBUG": "false",
-    "FLARUM_AUTO_INSTALL": "false"
+    "FLARUM_AUTO_INSTALL": "false",
+    "AUTH0_DOMAIN": "accounts.vz.gay",
+    "AUTH0_CLIENT_ID": "bhUmdBGTt9Tw39USPrbjhmnfR2f0zaJt",
+    "AUTH0_BUTTON_LABEL": "Continue with VZ Social"
   },
 
   // Smart Cron Trigger: checks D1 `queue_jobs` directly in Worker and only wakes Container if work exists.
