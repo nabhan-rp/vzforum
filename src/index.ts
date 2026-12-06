@@ -260,8 +260,8 @@ export class FlarumContainer extends DurableObject<Env> {
   }
 
   private getSleepAfterMs(): number {
-    const raw = Number.parseInt(this.env.CONTAINER_SLEEP_AFTER_SECONDS ?? "180", 10);
-    return Math.max(30, Number.isFinite(raw) ? raw : 180) * 1000;
+    const raw = Number.parseInt(this.env.CONTAINER_SLEEP_AFTER_SECONDS ?? "120", 10);
+    return Math.max(30, Number.isFinite(raw) ? raw : 120) * 1000;
   }
 
   private async applyInactivityTimeout(

@@ -10,8 +10,8 @@
 
 1. **Zero-Credential Cloudflare Bindings (`interceptOutboundHttp`):**
    PHP inside the container calls `http://cf-bindings.internal/{d1,r2,kv,email}` which Cloudflare's Durable Object intercepts and routes directly into `ResourceGateway` (`WorkerEntrypoint`). **No Cloudflare API tokens, Account IDs, or R2 S3 access keys required.**
-2. **Scale-to-Zero (`CONTAINER_SLEEP_AFTER_SECONDS=180`):**
-   The PHP container sleeps automatically after 3 minutes of idle time so you are **not** billed 24/7 when the forum is quiet.
+2. **Scale-to-Zero (`CONTAINER_SLEEP_AFTER_SECONDS=120`):**
+   The PHP container sleeps automatically after 2 minutes of idle time so you are **not** billed 24/7 when the forum is quiet.
 3. **Edge R2 Asset Proxy + Guest Edge Cache:**
    - `/assets/*` (JS, CSS, FontAwesome, avatars) are served straight from **Cloudflare R2 + Edge Cache** without waking the container.
    - Public guest traffic (`GET` without `flarum_session` cookie) is cached at the edge (`GUEST_CACHE_TTL_SECONDS=30`) so bots and passive readers don't wake the container either.

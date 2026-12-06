@@ -58,7 +58,7 @@
 
   // Non-secret runtime defaults (override freely in Cloudflare Dashboard without touching code)
   "vars": {
-    "CONTAINER_SLEEP_AFTER_SECONDS": "180",
+    "CONTAINER_SLEEP_AFTER_SECONDS": "120",
     "GUEST_CACHE_TTL_SECONDS": "30",
     "FLARUM_DEBUG": "false",
     "FLARUM_AUTO_INSTALL": "false"
