@@ -36,11 +36,11 @@ In Cloudflare Dashboard → Workers → Settings → Variables & Secrets:
 - `FLARUM_ADMIN_USER` = `admin`
 - `FLARUM_ADMIN_EMAIL` = `admin@vz.gay`
 - Secret `FLARUM_ADMIN_PASSWORD` = *(your strong password)*
-- Optional Secret `RESEND_API_KEY` = *(enables real transactional emails via Resend without SMTP)*
+- **Transactional Email:** Powered natively by Cloudflare Email Sending (`SEND_EMAIL` binding in `wrangler.jsonc`, sender `FLARUM_MAIL_FROM` = `community@noreply.vz.gay`) — zero third-party mail API secrets required.
 
 ### VZ Accounts OIDC (`accounts.vz.gay`) & `myaccount.vz.gay` Integration
 - **OIDC Issuer & Discovery:** `https://accounts.vz.gay` (`/.well-known/openid-configuration`), `client_id` = `vzforum`, callbacks `https://forum.vz.gay/auth/callback` and `https://forum.vz.gay/auth/oidc`.
-- **Optional Secret `VZ_OIDC_CLIENT_SECRET`** *(or `AUTH0_CLIENT_SECRET`)*: confidential client secret matching `oauth_clients.client_secret_hash` in `vzaccounts`.
+- **Optional Secret `VZ_OIDC_CLIENT_SECRET`**: confidential client secret matching `oauth_clients.client_secret_hash` in `vzaccounts`.
 - **Secret `INTERNAL_RPC_SECRET`**: shared secret verified in constant time by `GET /internal/v1/user-summary` (`X-VZ-Internal-Secret`) for `myaccount.vz.gay` strictly read-only forum activity summaries.
 - **Reference Helper:** See [`flarum_vz_oidc_provider.php.txt`](flarum_vz_oidc_provider.php.txt) for standalone PHP OIDC PKCE reference helpers.
 

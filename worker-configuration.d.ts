@@ -4,6 +4,16 @@ interface Env {
   DB: D1Database;
   R2: R2Bucket;
   KV: KVNamespace;
+  SEND_EMAIL?: {
+    send(message: {
+      from: string;
+      to: string | string[];
+      subject: string;
+      text?: string;
+      html?: string;
+      replyTo?: string;
+    }): Promise<{ messageId?: string } | void>;
+  };
 
   // Non-secret vars from wrangler.jsonc
   CONTAINER_SLEEP_AFTER_SECONDS?: string;

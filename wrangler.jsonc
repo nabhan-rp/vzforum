@@ -56,12 +56,19 @@
     }
   ],
 
+  "send_email": [
+    {
+      "name": "SEND_EMAIL"
+    }
+  ],
+
   // Non-secret runtime defaults (override freely in Cloudflare Dashboard without touching code)
   "vars": {
     "CONTAINER_SLEEP_AFTER_SECONDS": "120",
     "GUEST_CACHE_TTL_SECONDS": "30",
     "FLARUM_DEBUG": "false",
     "FLARUM_AUTO_INSTALL": "false",
+    "FLARUM_MAIL_FROM": "community@noreply.vz.gay",
     "VZ_ACCOUNTS_ISSUER": "https://accounts.vz.gay",
     "VZ_OIDC_CLIENT_ID": "vzforum",
     "VZ_OIDC_SCOPES": "openid profile email",

@@ -171,9 +171,49 @@ export class ResourceGateway extends WorkerEntrypoint<Env, GatewayProps> {
         }
       }
 
-      // --- Serverless Transactional Email ---
+      // --- Serverless Transactional Email (Native Cloudflare Email Sending) ---
       if (path === "/email/send" && request.method === "POST") {
         const payload = (await request.json()) as EmailSendPayload;
+        const recipients = Array.isArray(payload.to)
+          ? payload.to.map((r) => String(r).trim()).filter(Boolean)
+          : [];
+        if (recipients.length === 0) {
+          return Response.json({ success: false, error: "No recipients specified" }, { status: 400 });
+        }
+
+        const defaultFrom = (this.env.FLARUM_MAIL_FROM ?? "").trim() || "community@noreply.vz.gay";
+        const requestedFrom = (payload.from ?? "").trim();
+        const from = requestedFrom.toLowerCase().endsWith("@noreply.vz.gay")
+          ? requestedFrom
+          : defaultFrom;
+        const subject = (payload.subject ?? "").trim() || "Notifikasi VZ Forum";
+        const html = (payload.html ?? "").trim();
+        const rawText = (payload.text ?? "").trim();
+        const text =
+          rawText ||
+          (html
+            ? html
+                .replace(/<[^>]+>/g, " ")
+                .replace(/\s+/g, " ")
+                .trim()
+            : subject);
+
+        if (this.env.SEND_EMAIL) {
+          const sendRes = await this.env.SEND_EMAIL.send({
+            from,
+            to: recipients.length === 1 ? recipients[0] : recipients,
+            subject,
+            text,
+            ...(html ? { html } : {}),
+          });
+          return Response.json({
+            success: true,
+            provider: "cloudflare-email",
+            ...(sendRes && typeof sendRes === "object" && "messageId" in sendRes
+              ? { messageId: sendRes.messageId }
+              : {}),
+          });
+        }
 
         if (this.env.RESEND_API_KEY) {
           const resendRes = await fetch("https://api.resend.com/emails", {
@@ -183,11 +223,11 @@ export class ResourceGateway extends WorkerEntrypoint<Env, GatewayProps> {
               "Content-Type": "application/json",
             },
             body: JSON.stringify({
-              from: payload.from,
-              to: payload.to,
-              subject: payload.subject,
-              html: payload.html || undefined,
-              text: payload.text || undefined,
+              from,
+              to: recipients,
+              subject,
+              html: html || undefined,
+              text: text || undefined,
             }),
           });
           if (!resendRes.ok) {
@@ -198,13 +238,13 @@ export class ResourceGateway extends WorkerEntrypoint<Env, GatewayProps> {
           return Response.json({ success: true, provider: "resend" });
         }
 
-        // Safe structured log fallback when no external mail provider secret is configured yet.
+        // Safe structured log fallback when SEND_EMAIL binding is unavailable (e.g. local dev).
         console.log(
           JSON.stringify({
             event: "flarum_email_logged",
-            from: payload.from,
-            to: payload.to,
-            subject: payload.subject,
+            from,
+            to: recipients,
+            subject,
           })
         );
         return Response.json({ success: true, provider: "log" });
