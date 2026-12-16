@@ -124,8 +124,15 @@ class Auth0Config
 
     public function clientSecret(): string
     {
-        return $this->readFirstNonEmpty([
+        $vzSecret = $this->readFirstNonEmpty([
             ['VZ_OIDC_CLIENT_SECRET', 'vz_oidc.client_secret'],
+        ]);
+
+        if ($vzSecret !== '' || $this->domain() === self::DEFAULT_ISSUER_HOST) {
+            return $vzSecret;
+        }
+
+        return $this->readFirstNonEmpty([
             ['AUTH0_CLIENT_SECRET', 'auth0.client_secret'],
         ]);
     }

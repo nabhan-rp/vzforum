@@ -12,3 +12,5 @@ flarum/vendor
 flarum/storage/logs/*
 flarum/storage/cache/*
 flarum/storage/sessions/*
+test
+*.php.txt

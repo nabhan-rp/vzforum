@@ -331,7 +331,11 @@ export class FlarumContainer extends DurableObject<Env> {
     if (this.env.VZ_MYACCOUNT_URL) containerEnv.VZ_MYACCOUNT_URL = this.env.VZ_MYACCOUNT_URL;
     if (this.env.AUTH0_DOMAIN) containerEnv.AUTH0_DOMAIN = this.env.AUTH0_DOMAIN;
     if (this.env.AUTH0_CLIENT_ID) containerEnv.AUTH0_CLIENT_ID = this.env.AUTH0_CLIENT_ID;
-    if (this.env.AUTH0_CLIENT_SECRET) containerEnv.AUTH0_CLIENT_SECRET = this.env.AUTH0_CLIENT_SECRET;
+    const issuerRaw = (this.env.VZ_ACCOUNTS_ISSUER ?? this.env.AUTH0_DOMAIN ?? "accounts.vz.gay").toLowerCase();
+    const isVzAccounts = issuerRaw.includes("accounts.vz.gay");
+    if (!isVzAccounts && this.env.AUTH0_CLIENT_SECRET) {
+      containerEnv.AUTH0_CLIENT_SECRET = this.env.AUTH0_CLIENT_SECRET;
+    }
     if (this.env.AUTH0_BUTTON_LABEL) containerEnv.AUTH0_BUTTON_LABEL = this.env.AUTH0_BUTTON_LABEL;
     if (this.env.AUTH0_AUTO_REGISTER) containerEnv.AUTH0_AUTO_REGISTER = this.env.AUTH0_AUTO_REGISTER;
     if (this.env.AUTH0_SCOPES) containerEnv.AUTH0_SCOPES = this.env.AUTH0_SCOPES;
