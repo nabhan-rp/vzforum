@@ -1,0 +1,205 @@
+<?php
+
+/**
+ * VZ Accounts OIDC (PKCE S256) Provider Reference for VZ Forum (`forum.vz.gay`).
+ *
+ * Stored intentionally with `.php.txt` suffix per repository policy.
+ * The active Flarum OIDC integration lives in `flarum/src/Auth/`:
+ *   - `Auth0Config.php`             (OIDC Discovery + env/settings resolver)
+ *   - `Auth0RedirectController.php` (GET /auth/oidc, PKCE S256 authorization)
+ *   - `Auth0CallbackController.php` (GET /auth/callback & /auth/oidc callback + auto-link)
+ *   - `Auth0ForumContent.php`       (Login modal button + myaccount.vz.gay links)
+ *
+ * OIDC Provider:
+ *   Issuer:              https://accounts.vz.gay
+ *   Discovery:           https://accounts.vz.gay/.well-known/openid-configuration
+ *   Authorize Endpoint:  https://accounts.vz.gay/oauth/authorize
+ *   Token Endpoint:      https://accounts.vz.gay/oauth/token
+ *   UserInfo Endpoint:   https://accounts.vz.gay/oauth/userinfo
+ *   End Session:         https://accounts.vz.gay/oauth/logout
+ *   Client ID:           vzforum
+ *   Redirect URIs:       https://forum.vz.gay/auth/callback, https://forum.vz.gay/auth/oidc
+ *   Account Portal:      https://myaccount.vz.gay
+ */
+
+declare(strict_types=1);
+
+final class FlarumVzOidcProviderReference
+{
+    public const ISSUER = 'https://accounts.vz.gay';
+    public const DISCOVERY_URL = 'https://accounts.vz.gay/.well-known/openid-configuration';
+    public const CLIENT_ID = 'vzforum';
+    public const REDIRECT_URI = 'https://forum.vz.gay/auth/callback';
+    public const SCOPES = 'openid profile email';
+    public const MYACCOUNT_URL = 'https://myaccount.vz.gay';
+
+    /**
+     * Fetches and caches OIDC Discovery metadata from `accounts.vz.gay`.
+     *
+     * @return array<string, mixed>
+     */
+    public static function fetchDiscovery(): array
+    {
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'GET',
+                'header' => "Accept: application/json\r\n",
+                'timeout' => 5,
+            ],
+        ]);
+
+        $raw = @file_get_contents(self::DISCOVERY_URL, false, $ctx);
+        $decoded = is_string($raw) ? json_decode($raw, true) : null;
+
+        if (is_array($decoded) && ! empty($decoded['authorization_endpoint'])) {
+            return $decoded;
+        }
+
+        return [
+            'issuer' => self::ISSUER,
+            'authorization_endpoint' => self::ISSUER.'/oauth/authorize',
+            'token_endpoint' => self::ISSUER.'/oauth/token',
+            'userinfo_endpoint' => self::ISSUER.'/oauth/userinfo',
+            'end_session_endpoint' => self::ISSUER.'/oauth/logout',
+        ];
+    }
+
+    /**
+     * Builds an Authorization Code + PKCE (`S256`) redirect URL for `forum.vz.gay`.
+     *
+     * @return array{state: string, code_verifier: string, code_challenge: string, authorize_url: string}
+     */
+    public static function createAuthorizationRequest(
+        string $clientId = self::CLIENT_ID,
+        string $redirectUri = self::REDIRECT_URI
+    ): array {
+        $discovery = self::fetchDiscovery();
+        $authEndpoint = (string) ($discovery['authorization_endpoint'] ?? (self::ISSUER.'/oauth/authorize'));
+
+        $state = bin2hex(random_bytes(24));
+        $codeVerifier = rtrim(strtr(base64_encode(random_bytes(48)), '+/', '-_'), '=');
+        $codeChallenge = rtrim(strtr(base64_encode(hash('sha256', $codeVerifier, true)), '+/', '-_'), '=');
+
+        $authorizeUrl = $authEndpoint.'?'.http_build_query([
+            'response_type' => 'code',
+            'client_id' => $clientId,
+            'redirect_uri' => $redirectUri,
+            'scope' => self::SCOPES,
+            'state' => $state,
+            'code_challenge' => $codeChallenge,
+            'code_challenge_method' => 'S256',
+        ], '', '&', PHP_QUERY_RFC3986);
+
+        return [
+            'state' => $state,
+            'code_verifier' => $codeVerifier,
+            'code_challenge' => $codeChallenge,
+            'authorize_url' => $authorizeUrl,
+        ];
+    }
+
+    /**
+     * Exchanges authorization code + PKCE verifier (with optional client_secret) and fetches `/oauth/userinfo`.
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function exchangeCodeAndFetchUserInfo(
+        string $code,
+        string $codeVerifier,
+        ?string $clientSecret = null,
+        string $clientId = self::CLIENT_ID,
+        string $redirectUri = self::REDIRECT_URI
+    ): ?array {
+        $discovery = self::fetchDiscovery();
+        $tokenEndpoint = (string) ($discovery['token_endpoint'] ?? (self::ISSUER.'/oauth/token'));
+        $userinfoEndpoint = (string) ($discovery['userinfo_endpoint'] ?? (self::ISSUER.'/oauth/userinfo'));
+
+        $form = [
+            'grant_type' => 'authorization_code',
+            'client_id' => $clientId,
+            'code' => $code,
+            'redirect_uri' => $redirectUri,
+            'code_verifier' => $codeVerifier,
+        ];
+        if ($clientSecret !== null && trim($clientSecret) !== '') {
+            $form['client_secret'] = trim($clientSecret);
+        }
+
+        $tokenCtx = stream_context_create([
+            'http' => [
+                'method' => 'POST',
+                'header' => "Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n",
+                'content' => http_build_query($form, '', '&', PHP_QUERY_RFC3986),
+                'timeout' => 12,
+            ],
+        ]);
+        $tokenRaw = @file_get_contents($tokenEndpoint, false, $tokenCtx);
+        $tokenData = is_string($tokenRaw) ? json_decode($tokenRaw, true) : null;
+        $accessToken = is_array($tokenData) ? trim((string) ($tokenData['access_token'] ?? '')) : '';
+        if ($accessToken === '') {
+            return null;
+        }
+
+        $userCtx = stream_context_create([
+            'http' => [
+                'method' => 'GET',
+                'header' => "Authorization: Bearer {$accessToken}\r\nAccept: application/json\r\n",
+                'timeout' => 10,
+            ],
+        ]);
+        $userRaw = @file_get_contents($userinfoEndpoint, false, $userCtx);
+        $profile = is_string($userRaw) ? json_decode($userRaw, true) : null;
+
+        return is_array($profile) ? $profile : null;
+    }
+
+    /**
+     * Produces deduplicated candidate email addresses (primary email + `@vz.gay` / `@imy.li`)
+     * for matching existing Flarum `users` rows without creating duplicate accounts.
+     *
+     * @param  array<string, mixed>  $profile
+     * @return array<int, string>
+     */
+    public static function resolveCandidateMemberEmails(array $profile): array
+    {
+        $emails = [];
+        $push = static function (string $value) use (&$emails): void {
+            $clean = strtolower(trim($value));
+            if ($clean !== '' && str_contains($clean, '@') && ! in_array($clean, $emails, true)) {
+                $emails[] = $clean;
+            }
+        };
+
+        $primary = strtolower(trim((string) ($profile['email'] ?? '')));
+        $verified = filter_var($profile['email_verified'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        if ($primary !== '' && ($verified || str_ends_with($primary, '@vz.gay') || str_ends_with($primary, '@imy.li'))) {
+            $push($primary);
+        }
+
+        $vzMail = strtolower(trim((string) ($profile['vz_mail'] ?? '')));
+        if ($vzMail !== '' && str_contains($vzMail, '@')) {
+            $local = explode('@', $vzMail, 2)[0];
+            if ($local !== '') {
+                $push($local.'@vz.gay');
+                $push($local.'@imy.li');
+            }
+            $push($vzMail);
+        }
+
+        $username = strtolower(trim((string) ($profile['preferred_username'] ?? '')));
+        if ($username !== '' && preg_match('/^[a-z0-9][a-z0-9._-]{1,31}$/', $username) === 1) {
+            $push($username.'@vz.gay');
+            $push($username.'@imy.li');
+        }
+
+        return $emails;
+    }
+
+    /**
+     * Profile & password settings target for forum members.
+     */
+    public static function getAccountSettingsUrl(): string
+    {
+        return self::MYACCOUNT_URL;
+    }
+}

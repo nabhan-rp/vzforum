@@ -4,6 +4,7 @@
  */
 
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { handleInternalUserSummary, timingSafeEquals } from "./userSummary";
 
 interface GatewayProps {
   internalSecret?: string;
@@ -24,24 +25,6 @@ interface EmailSendPayload {
   subject: string;
   text?: string;
   html?: string;
-}
-
-/**
- * Constant-time string comparison using Web Crypto subtle digest to avoid timing leaks.
- */
-async function timingSafeEquals(a: string, b: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-  const [hashA, hashB] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(a)),
-    crypto.subtle.digest("SHA-256", encoder.encode(b)),
-  ]);
-  const viewA = new Uint8Array(hashA);
-  const viewB = new Uint8Array(hashB);
-  let diff = 0;
-  for (let i = 0; i < viewA.length; i++) {
-    diff |= viewA[i] ^ viewB[i];
-  }
-  return diff === 0;
 }
 
 /**
@@ -338,6 +321,14 @@ export class FlarumContainer extends DurableObject<Env> {
     if (this.env.FLARUM_ADMIN_PASSWORD) containerEnv.FLARUM_ADMIN_PASSWORD = this.env.FLARUM_ADMIN_PASSWORD;
     if (this.env.FLARUM_MAIL_FROM) containerEnv.FLARUM_MAIL_FROM = this.env.FLARUM_MAIL_FROM;
     if (this.env.CF_R2_PUBLIC_URL) containerEnv.CF_R2_PUBLIC_URL = this.env.CF_R2_PUBLIC_URL;
+    if (this.env.VZ_ACCOUNTS_ISSUER) containerEnv.VZ_ACCOUNTS_ISSUER = this.env.VZ_ACCOUNTS_ISSUER;
+    if (this.env.VZ_OIDC_CLIENT_ID) containerEnv.VZ_OIDC_CLIENT_ID = this.env.VZ_OIDC_CLIENT_ID;
+    if (this.env.VZ_OIDC_CLIENT_SECRET) containerEnv.VZ_OIDC_CLIENT_SECRET = this.env.VZ_OIDC_CLIENT_SECRET;
+    if (this.env.VZ_OIDC_SCOPES) containerEnv.VZ_OIDC_SCOPES = this.env.VZ_OIDC_SCOPES;
+    if (this.env.VZ_OIDC_AUTO_REGISTER) containerEnv.VZ_OIDC_AUTO_REGISTER = this.env.VZ_OIDC_AUTO_REGISTER;
+    if (this.env.VZ_OIDC_BUTTON_LABEL) containerEnv.VZ_OIDC_BUTTON_LABEL = this.env.VZ_OIDC_BUTTON_LABEL;
+    if (this.env.VZ_OIDC_REDIRECT_URI) containerEnv.VZ_OIDC_REDIRECT_URI = this.env.VZ_OIDC_REDIRECT_URI;
+    if (this.env.VZ_MYACCOUNT_URL) containerEnv.VZ_MYACCOUNT_URL = this.env.VZ_MYACCOUNT_URL;
     if (this.env.AUTH0_DOMAIN) containerEnv.AUTH0_DOMAIN = this.env.AUTH0_DOMAIN;
     if (this.env.AUTH0_CLIENT_ID) containerEnv.AUTH0_CLIENT_ID = this.env.AUTH0_CLIENT_ID;
     if (this.env.AUTH0_CLIENT_SECRET) containerEnv.AUTH0_CLIENT_SECRET = this.env.AUTH0_CLIENT_SECRET;
@@ -559,7 +550,7 @@ async function tryServeAssetFromR2(
     "Cache-Control",
     isVersioned ? "public, max-age=31536000, immutable" : "public, max-age=3600, stale-while-revalidate=86400"
   );
-  headers.set("X-Flarum-Edge", "r2-hit");
+  headers.set("X-Forum-Cache", "asset-cache");
 
   const response = new Response(request.method === "HEAD" ? null : object.body, {
     status: 200,
@@ -575,6 +566,7 @@ function isGuestCacheable(request: Request, url: URL): boolean {
   if (
     url.pathname.startsWith("/admin") ||
     url.pathname.startsWith("/auth/") ||
+    url.pathname.startsWith("/internal/") ||
     url.pathname.startsWith("/_cf_internal")
   ) {
     return false;
@@ -582,6 +574,7 @@ function isGuestCacheable(request: Request, url: URL): boolean {
   if (
     url.searchParams.has("_flarum_auth") ||
     url.searchParams.has("_flarum_linked") ||
+    url.searchParams.has("_sso_error") ||
     url.searchParams.has("_auth0_error")
   ) {
     return false;
@@ -596,9 +589,14 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    // Block external calls to internal endpoints.
+    // Block external calls to internal container endpoints.
     if (url.pathname.startsWith("/_cf_internal/")) {
       return new Response("Forbidden", { status: 403 });
+    }
+
+    // Strictly read-only internal summary endpoint for myaccount.vz.gay (0 container wake-up).
+    if (url.pathname === "/internal/v1/user-summary") {
+      return handleInternalUserSummary(request, env);
     }
 
     try {
@@ -615,7 +613,7 @@ export default {
           const cached = await caches.default.match(request);
           if (cached) {
             const hitHeaders = new Headers(cached.headers);
-            hitHeaders.set("X-Flarum-Edge", "guest-cache-hit");
+            hitHeaders.set("X-Forum-Cache", "edge-cache");
             return new Response(cached.body, { status: cached.status, headers: hitHeaders });
           }
         } catch {
@@ -637,7 +635,7 @@ export default {
       ) {
         const headers = new Headers(response.headers);
         headers.set("Cache-Control", `public, s-maxage=${guestTtl}, stale-while-revalidate=${guestTtl * 2}`);
-        headers.set("X-Flarum-Edge", "container-origin");
+        headers.set("X-Forum-Cache", "origin");
         const toCache = new Response(response.body, { status: response.status, headers });
         ctx.waitUntil(caches.default.put(request, toCache.clone()).catch(() => {}));
         return toCache;
@@ -658,12 +656,24 @@ export default {
           stack,
         })
       );
-      const debug = (env.FLARUM_DEBUG ?? "false").toLowerCase() === "true";
+      const accept = (request.headers.get("Accept") ?? "").toLowerCase();
+      const friendlyMessage =
+        "Layanan VZ Forum sedang sibuk atau dalam pemeliharaan. Silakan muat ulang beberapa saat lagi.";
+      if (accept.includes("text/html")) {
+        return new Response(
+          `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VZ Forum</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:24px}.card{max-width:440px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;text-align:center;box-shadow:0 8px 30px rgba(15,23,42,.06)}h1{margin:0 0 8px;font-size:20px}p{margin:0 0 18px;color:#475569;line-height:1.5;font-size:14px}a{display:inline-block;padding:10px 18px;border-radius:10px;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:14px}</style></head><body><main class="card"><h1>VZ Forum</h1><p>${friendlyMessage}</p><a href="">Muat Ulang</a></main></body></html>`,
+          {
+            status: 502,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          }
+        );
+      }
       return Response.json(
         {
-          error: "Forum container temporarily unavailable",
-          rayId,
-          ...(debug ? { detail: message } : {}),
+          error: friendlyMessage,
         },
         {
           status: 502,

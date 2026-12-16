@@ -107,7 +107,7 @@ class ServerlessInstaller
 
         (new WriteSettings($db, [
             'forum_title' => $forumTitle,
-            'welcome_title' => 'Welcome to '.$forumTitle,
+            'welcome_title' => 'Selamat datang di '.$forumTitle,
             'mail_from' => $mailFrom,
             'mail_driver' => $mailDriver,
         ]))->run();

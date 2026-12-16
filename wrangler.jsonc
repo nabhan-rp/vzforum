@@ -62,9 +62,15 @@
     "GUEST_CACHE_TTL_SECONDS": "30",
     "FLARUM_DEBUG": "false",
     "FLARUM_AUTO_INSTALL": "false",
+    "VZ_ACCOUNTS_ISSUER": "https://accounts.vz.gay",
+    "VZ_OIDC_CLIENT_ID": "vzforum",
+    "VZ_OIDC_SCOPES": "openid profile email",
+    "VZ_OIDC_AUTO_REGISTER": "true",
+    "VZ_MYACCOUNT_URL": "https://myaccount.vz.gay",
     "AUTH0_DOMAIN": "accounts.vz.gay",
-    "AUTH0_CLIENT_ID": "bhUmdBGTt9Tw39USPrbjhmnfR2f0zaJt",
-    "AUTH0_BUTTON_LABEL": "Continue with VZ Social"
+    "AUTH0_CLIENT_ID": "vzforum",
+    "AUTH0_BUTTON_LABEL": "Masuk dengan Akun VZ",
+    "AUTH0_AUTO_REGISTER": "true"
   },
 
   // Smart Cron Trigger: checks D1 `queue_jobs` directly in Worker and only wakes Container if work exists.

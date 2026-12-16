@@ -33,8 +33,10 @@ return [
     (new Extend\Mail())
         ->driver('cloudflare-email', CloudflareEmailDriver::class),
 
-    // Optional Auth0 / OIDC SSO routes & Login Modal button (auto-enabled when AUTH0_DOMAIN + AUTH0_CLIENT_ID are set).
+    // VZ Accounts OIDC SSO routes & Login Modal integration (auto-enabled for accounts.vz.gay).
     (new Extend\Routes('forum'))
+        ->get('/auth/oidc', 'auth.oidc', Auth0RedirectController::class)
+        ->get('/auth/callback', 'auth.oidc.callback', Auth0CallbackController::class)
         ->get('/auth/auth0', 'auth.auth0', Auth0RedirectController::class)
         ->get('/auth/auth0/callback', 'auth.auth0.callback', Auth0CallbackController::class),
 

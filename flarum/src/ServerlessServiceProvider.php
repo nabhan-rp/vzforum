@@ -62,7 +62,12 @@ class ServerlessServiceProvider extends AbstractServiceProvider
         });
 
         $this->container->singleton(Auth0Config::class, function (Container $container): Auth0Config {
-            return new Auth0Config($container->make(SettingsRepositoryInterface::class));
+            $cache = $container->bound(Repository::class) ? $container->make(Repository::class) : null;
+
+            return new Auth0Config(
+                $container->make(SettingsRepositoryInterface::class),
+                $cache instanceof Repository ? $cache : null
+            );
         });
 
         /** @var CloudflareBindingsClient $client */

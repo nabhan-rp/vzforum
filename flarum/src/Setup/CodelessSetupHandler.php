@@ -44,9 +44,9 @@ class CodelessSetupHandler
 
         // Option A: Zero-click headless auto-install from environment variables / secrets.
         if (filter_var(getenv('FLARUM_AUTO_INSTALL') ?: 'false', FILTER_VALIDATE_BOOLEAN)) {
-            $title = getenv('FLARUM_TITLE') ?: 'My Flarum Forum';
+            $title = getenv('FLARUM_TITLE') ?: 'VZ Forum';
             $user = getenv('FLARUM_ADMIN_USER') ?: 'admin';
-            $email = getenv('FLARUM_ADMIN_EMAIL') ?: 'admin@example.com';
+            $email = getenv('FLARUM_ADMIN_EMAIL') ?: 'admin@vz.gay';
             $pass = getenv('FLARUM_ADMIN_PASSWORD') ?: '';
 
             if (strlen($pass) >= 8) {
@@ -68,11 +68,11 @@ class CodelessSetupHandler
             $confirm = (string) ($_POST['admin_password_confirm'] ?? '');
 
             if ($title === '' || $username === '' || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                $error = 'Please enter a valid forum title, admin username, and email address.';
+                $error = 'Mohon isi judul forum, username admin, dan alamat email yang valid.';
             } elseif (strlen($password) < 8) {
-                $error = 'Admin password must be at least 8 characters long.';
+                $error = 'Kata sandi admin minimal 8 karakter.';
             } elseif ($password !== $confirm) {
-                $error = 'Passwords do not match.';
+                $error = 'Konfirmasi kata sandi tidak cocok.';
             } else {
                 try {
                     $result = $installer->install($title, $username, $email, $password, $publicUrl);
@@ -91,7 +91,8 @@ class CodelessSetupHandler
 
                     return true;
                 } catch (\Throwable $e) {
-                    $error = 'Setup failed: '.$e->getMessage();
+                    error_log('VZ Forum setup failed: '.$e->getMessage());
+                    $error = 'Penyiapan forum belum berhasil diselesaikan. Silakan coba kembali.';
                 }
             }
         }
@@ -107,31 +108,24 @@ class CodelessSetupHandler
         header('Content-Type: text/html; charset=utf-8');
         header('Cache-Control: no-store, max-age=0');
 
-        $modeLabel = match ($this->client->getMode()) {
-            CloudflareBindingsClient::MODE_GATEWAY => 'Cloudflare Containers + D1 + R2 + KV',
-            CloudflareBindingsClient::MODE_WASM => 'Cloudflare Workers (php-wasm) + D1 + R2 + KV',
-            default => 'Local Development Mode',
-        };
-
         $safeUrl = htmlspecialchars($publicUrl, ENT_QUOTES, 'UTF-8');
-        $safeMode = htmlspecialchars($modeLabel, ENT_QUOTES, 'UTF-8');
         $errorBanner = $error !== null
             ? '<div class="alert">'.htmlspecialchars($error, ENT_QUOTES, 'UTF-8').'</div>'
             : '';
 
         echo <<<HTML
 <!doctype html>
-<html lang="en">
+<html lang="id">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flarum Serverless — Codeless Setup</title>
+  <title>VZ Forum — Penyiapan Awal</title>
   <style>
-    :root { --primary: #e7672e; --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --border: #334155; }
+    :root { --primary: #2563eb; --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; --border: #334155; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: radial-gradient(circle at top, #1e293b, #0f172a); color: var(--text); min-height: 100vh; display: grid; place-items: center; padding: 24px; }
     .card { width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 32px; box-shadow: 0 24px 60px rgba(0,0,0,0.45); }
-    .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #fdba74; background: rgba(231,103,46,0.16); border: 1px solid rgba(231,103,46,0.35); border-radius: 999px; padding: 4px 12px; margin-bottom: 12px; }
+    .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #93c5fd; background: rgba(37,99,235,0.16); border: 1px solid rgba(37,99,235,0.35); border-radius: 999px; padding: 4px 12px; margin-bottom: 12px; }
     h1 { margin: 0 0 6px; font-size: 24px; }
     p.sub { margin: 0 0 24px; color: var(--muted); font-size: 14px; line-height: 1.5; }
     .pill { font-size: 12px; color: #86efac; background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.3); padding: 10px 12px; border-radius: 10px; margin-bottom: 20px; }
@@ -146,30 +140,30 @@ class CodelessSetupHandler
 </head>
 <body>
   <main class="card">
-    <span class="badge">Flarum v2.0 Serverless</span>
-    <h1>Launch Your Forum</h1>
-    <p class="sub">Zero database credentials or config files needed. Cloudflare D1, R2, and KV are already auto-bound.</p>
-    <div class="pill"><strong>Runtime:</strong> {$safeMode}<br><strong>Site URL:</strong> {$safeUrl}</div>
+    <span class="badge">VZ Forum</span>
+    <h1>Siapkan Komunitas Anda</h1>
+    <p class="sub">Lengkapi judul forum dan akun pengelola utama untuk memulai diskusi komunitas.</p>
+    <div class="pill"><strong>Alamat Forum:</strong> {$safeUrl}</div>
     {$errorBanner}
     <form method="POST" action="/">
-      <label for="forum_title">Forum Title</label>
-      <input id="forum_title" name="forum_title" type="text" required placeholder="My Serverless Community">
+      <label for="forum_title">Judul Forum</label>
+      <input id="forum_title" name="forum_title" type="text" required value="VZ Forum" placeholder="VZ Forum">
 
-      <label for="admin_username">Admin Username</label>
+      <label for="admin_username">Username Admin</label>
       <input id="admin_username" name="admin_username" type="text" required placeholder="admin" pattern="[a-zA-Z0-9_-]{3,30}">
 
-      <label for="admin_email">Admin Email</label>
-      <input id="admin_email" name="admin_email" type="email" required placeholder="admin@yourdomain.com">
+      <label for="admin_email">Email Admin</label>
+      <input id="admin_email" name="admin_email" type="email" required placeholder="admin@vz.gay">
 
-      <label for="admin_password">Admin Password (min 8 chars)</label>
+      <label for="admin_password">Kata Sandi Admin (minimal 8 karakter)</label>
       <input id="admin_password" name="admin_password" type="password" required minlength="8">
 
-      <label for="admin_password_confirm">Confirm Password</label>
+      <label for="admin_password_confirm">Konfirmasi Kata Sandi</label>
       <input id="admin_password_confirm" name="admin_password_confirm" type="password" required minlength="8">
 
-      <button type="submit">Install Flarum Now</button>
+      <button type="submit">Aktifkan Forum</button>
     </form>
-    <p class="foot">Powered by Flarum (MIT License) &bull; Flarum Serverless</p>
+    <p class="foot">Ekosistem Komunitas VZ &bull; <a href="https://myaccount.vz.gay" style="color:#93c5fd">Akun VZ</a></p>
   </main>
 </body>
 </html>
