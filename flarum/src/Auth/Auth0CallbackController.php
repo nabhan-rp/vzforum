@@ -573,7 +573,10 @@ class Auth0CallbackController implements RequestHandlerInterface
             $suffix++;
         }
 
-        $user = User::register($username, $registrationEmail, Str::random(32));
+        $user = new User();
+        $user->username = $username;
+        $user->email = $registrationEmail;
+        $user->password = Str::random(32);
         $user->activate();
         $user->joined_at = Carbon::now();
         $user->save();

@@ -140,11 +140,14 @@ HTML;
 
     if (extendMod && extendMod.extend && LogInModal) {
       extendMod.extend(LogInModal.prototype, 'footer', function (vnodes) {
-        if (!Array.isArray(vnodes)) return;
-        vnodes.push(
+        var target = Array.isArray(vnodes)
+          ? vnodes
+          : (vnodes && Array.isArray(vnodes.children) ? vnodes.children : null);
+        if (!target) return;
+        target.push(
           m(
             'p',
-            { className: 'LogInModal-forgotPassword' },
+            { className: 'LogInModal-forgotPassword LogInModal-vzAccount' },
             m(
               'a',
               {
